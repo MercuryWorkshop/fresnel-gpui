@@ -58,6 +58,7 @@ mod path;
 mod platform;
 mod platform_scheduler;
 mod scene;
+mod scroll_inertia;
 mod shared_uri;
 mod spring;
 mod style;
@@ -309,6 +310,7 @@ pub use scene::{
     PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
     quad_depth_scale,
 };
+pub use scroll_inertia::{platform_scroll_inertia, set_platform_scroll_inertia};
 pub use shared_uri::SharedUri;
 pub use spring::{
     AnimationPhase, Interpolate, SpringAnimation, SpringConfig, SpringPlayback, SpringState,
