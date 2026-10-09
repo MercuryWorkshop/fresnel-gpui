@@ -5908,7 +5908,8 @@ impl Window {
         self.platform_window.release_external_texture(id);
     }
 
-    /// Paint an imported texture into `bounds`, stretched to them.
+    /// Paint the top-left `source` of an imported texture into `bounds`,
+    /// stretched to them.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -5916,6 +5917,7 @@ impl Window {
         &mut self,
         bounds: Bounds<Pixels>,
         texture: crate::ExternalTextureId,
+        source: Size<DevicePixels>,
     ) {
         use crate::PaintSurface;
 
@@ -5928,6 +5930,7 @@ impl Window {
             bounds,
             content_mask,
             texture,
+            source,
         });
     }
 

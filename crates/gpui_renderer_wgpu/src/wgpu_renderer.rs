@@ -1740,7 +1740,7 @@ impl WgpuRendererCore {
             .map(|surface| {
                 // A surface whose texture is gone keeps its slot, so that
                 // instance indices still match `scene.surfaces`, but is not drawn.
-                let size = self
+                let texture_size = self
                     .external_textures
                     .get(&surface.texture.0)
                     .map(|external| external.texture.size())
@@ -1749,6 +1749,16 @@ impl WgpuRendererCore {
                         height: 1,
                         depth_or_array_layers: 1,
                     });
+                let texture_width = texture_size.width as i32;
+                let texture_height = texture_size.height as i32;
+                let visible_width = surface.source.width.0.clamp(0, texture_width);
+                let visible_height = surface.source.height.0.clamp(0, texture_height);
+                // An empty source means the whole texture.
+                let (visible_width, visible_height) = if visible_width == 0 || visible_height == 0 {
+                    (texture_width, texture_height)
+                } else {
+                    (visible_width, visible_height)
+                };
                 gpui::PolychromeSprite {
                     order: surface.order,
                     pad: 0,
@@ -1766,10 +1776,7 @@ impl WgpuRendererCore {
                         padding: 0,
                         bounds: Bounds::new(
                             gpui::point(DevicePixels(0), DevicePixels(0)),
-                            gpui::size(
-                                DevicePixels(size.width as i32),
-                                DevicePixels(size.height as i32),
-                            ),
+                            gpui::size(DevicePixels(visible_width), DevicePixels(visible_height)),
                         ),
                     },
                 }

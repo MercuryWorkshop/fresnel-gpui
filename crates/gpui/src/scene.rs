@@ -1226,6 +1226,10 @@ pub struct PaintSurface {
     /// A texture the platform imported from outside (a dma-buf, on Linux).
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub texture: crate::ExternalTextureId,
+    /// How much of the texture to show, from its top left (a producer may
+    /// render a frame smaller than the buffer it allocated).
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub source: crate::Size<crate::DevicePixels>,
 }
 
 impl From<PaintSurface> for Primitive {

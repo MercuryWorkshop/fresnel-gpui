@@ -274,7 +274,7 @@ pub use platform::{
     TitlebarOptions, UTF16Selection, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowButton, WindowButtonLayout, WindowControls, WindowDecorations, WindowInsets, WindowKind,
     WindowOptions, WindowParams, WindowVisibility, WindowingRequest, get_gamma_correction_ratios,
-    popup, refresh_interval_from_hz,
+    native_key_code, popup, refresh_interval_from_hz, with_native_key_code,
 };
 #[doc(hidden)]
 pub use platform::{
