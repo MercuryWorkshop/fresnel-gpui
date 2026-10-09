@@ -245,6 +245,8 @@ pub use path::{
 };
 #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 pub use platform::ActivationPolicy;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub use platform::DmabufImage;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -259,8 +261,8 @@ pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
     CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
-    DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
-    GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
+    DrawOutcome, DummyKeyboardMapper, ExternalTextureId, FontData, FrameRequestSource,
+    GenericFontFamily, GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
     KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
     MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers, NoopTextSystem,
     OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay,

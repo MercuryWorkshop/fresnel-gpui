@@ -1223,6 +1223,9 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    /// A texture the platform imported from outside (a dma-buf, on Linux).
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub texture: crate::ExternalTextureId,
 }
 
 impl From<PaintSurface> for Primitive {

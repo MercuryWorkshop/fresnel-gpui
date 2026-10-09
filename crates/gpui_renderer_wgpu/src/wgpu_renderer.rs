@@ -168,6 +168,9 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    /// One sprite per `scene.surfaces` entry, in the same order.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    surfaces: InstanceBinding,
 }
 
 struct WgpuBindGroupLayouts {
@@ -229,6 +232,16 @@ struct WgpuRendererCore {
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+    /// Textures imported from outside (dma-bufs), by `ExternalTextureId`.
+    /// They belong to the device, so they are dropped with the core.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    external_textures: FxHashMap<u64, ExternalTexture>,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+struct ExternalTexture {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -266,6 +279,10 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    /// Kept here rather than in the core so that an id is never reused after
+    /// a device recovery replaces the core.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    next_external_texture_id: u64,
 }
 
 /// The format of a surface's textures, and the format GPUI draws into them with.
@@ -572,6 +589,8 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            next_external_texture_id: 1,
         })
     }
 }
@@ -1355,6 +1374,8 @@ impl WgpuRendererCore {
             #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
             target_format,
             max_texture_size,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            external_textures: FxHashMap::default(),
         }
     }
 
@@ -1605,9 +1626,13 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                    PrimitiveBatch::Surfaces(range) => {
+                        self.draw_surfaces(scene, &instance_bindings.surfaces, range, &mut pass)
+                    }
+                    // macOS video surfaces are drawn by the Metal renderer.
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    PrimitiveBatch::Surfaces(_) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1696,7 +1721,96 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            surfaces: {
+                let sprites = self.surface_sprites(scene);
+                self.write_instance_binding("surfaces_bind_group", instance_offset, &sprites)?
+            },
         })
+    }
+
+    /// Each imported texture stretched over its surface's bounds: a polychrome
+    /// sprite whose tile is the whole texture, drawn with the texture bound in
+    /// place of an atlas page.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn surface_sprites(&self, scene: &Scene) -> Vec<gpui::PolychromeSprite> {
+        scene
+            .surfaces
+            .iter()
+            .map(|surface| {
+                // A surface whose texture is gone keeps its slot, so that
+                // instance indices still match `scene.surfaces`, but is not drawn.
+                let size = self
+                    .external_textures
+                    .get(&surface.texture.0)
+                    .map(|external| external.texture.size())
+                    .unwrap_or(wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    });
+                gpui::PolychromeSprite {
+                    order: surface.order,
+                    pad: 0,
+                    grayscale: false.into(),
+                    opacity: 1.0,
+                    bounds: surface.bounds,
+                    content_mask: surface.content_mask,
+                    corner_radii: Default::default(),
+                    tile: gpui::AtlasTile {
+                        texture_id: AtlasTextureId {
+                            index: 0,
+                            kind: gpui::AtlasTextureKind::Polychrome,
+                        },
+                        tile_id: gpui::TileId(0),
+                        padding: 0,
+                        bounds: Bounds::new(
+                            gpui::point(DevicePixels(0), DevicePixels(0)),
+                            gpui::size(
+                                DevicePixels(size.width as i32),
+                                DevicePixels(size.height as i32),
+                            ),
+                        ),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn draw_surfaces(
+        &self,
+        scene: &Scene,
+        instances: &InstanceBinding,
+        range: Range<usize>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        for index in range {
+            let Some(surface) = scene.surfaces.get(index) else {
+                continue;
+            };
+            let Some(external) = self.external_textures.get(&surface.texture.0) else {
+                continue;
+            };
+            pass.set_pipeline(&self.resources().pipelines.poly_sprites);
+            pass.set_bind_group(1, &instances.bind_group, &[]);
+            pass.set_bind_group(2, &external.bind_group, &[]);
+            let instance = instances.first_instance + index as u32;
+            pass.draw(0..4, instance..instance + 1);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn insert_external_texture(&mut self, id: u64, texture: wgpu::Texture) {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.create_texture_bind_group("external_texture_bind_group", &view);
+        self.external_textures.insert(
+            id,
+            ExternalTexture {
+                texture,
+                bind_group,
+            },
+        );
     }
 
     fn create_texture_bind_group(
@@ -2221,6 +2335,28 @@ impl WgpuRenderer {
     /// Returns true if the GPU device was lost and recovery is needed.
     pub fn device_lost(&self) -> bool {
         self.device_errors.device_lost()
+    }
+
+    /// Import another process's dma-buf as a texture `paint_external_texture`
+    /// can draw (Vulkan, with the modifier extension — `dmabuf::open_device`).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn import_dmabuf(
+        &mut self,
+        image: &gpui::DmabufImage,
+    ) -> anyhow::Result<gpui::ExternalTextureId> {
+        let id = self.next_external_texture_id;
+        let core = self.core_mut().context("the renderer has no GPU device")?;
+        let texture = crate::dmabuf::import(&core.resources.device, image)?;
+        core.insert_external_texture(id, texture);
+        self.next_external_texture_id += 1;
+        Ok(gpui::ExternalTextureId(id))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub fn release_external_texture(&mut self, id: gpui::ExternalTextureId) {
+        if let Some(core) = self.core_mut() {
+            core.external_textures.remove(&id.0);
+        }
     }
 
     /// Returns true if a redraw is needed because GPU state was cleared.

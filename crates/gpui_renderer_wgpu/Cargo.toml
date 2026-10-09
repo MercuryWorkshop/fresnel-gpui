@@ -50,6 +50,10 @@ font-kit = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
+# Importing another process's dma-buf through wgpu-hal's Vulkan device
+# (`dmabuf.rs`): the version wgpu-hal itself uses.
+ash = "0.38"
+libc.workspace = true
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
