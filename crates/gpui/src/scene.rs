@@ -99,6 +99,12 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
+    /// What `Window::paint_overlay` painted, which the platform composites
+    /// above its own views in the window. Kept once allocated, so a frame
+    /// that paints no overlay still clears the previous one.
+    overlay: Option<Box<Scene>>,
+    /// How many overlays are open: while any is, painting goes to `overlay`.
+    overlay_depth: u32,
 }
 
 #[expect(missing_docs)]
@@ -119,6 +125,33 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        if let Some(overlay) = &mut self.overlay {
+            overlay.clear();
+        }
+        self.overlay_depth = 0;
+    }
+
+    /// What was painted into the window's overlay (`Window::paint_overlay`).
+    pub fn overlay(&self) -> Option<&Scene> {
+        self.overlay.as_deref()
+    }
+
+    pub(crate) fn push_overlay(&mut self) {
+        self.overlay_depth += 1;
+    }
+
+    pub(crate) fn pop_overlay(&mut self) {
+        debug_assert!(self.overlay_depth > 0, "unbalanced scene overlays");
+        self.overlay_depth = self.overlay_depth.saturating_sub(1);
+    }
+
+    /// The scene painting goes to: the overlay's while one is open.
+    fn paint_target(&mut self) -> &mut Scene {
+        if self.overlay_depth > 0 {
+            self.overlay.get_or_insert_default()
+        } else {
+            self
+        }
     }
 
     /// How long the window may wait between presents of this scene while only
@@ -162,6 +195,10 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if self.overlay_depth > 0 {
+            self.paint_target().push_layer();
+            return;
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -173,6 +210,10 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        if self.overlay_depth > 0 {
+            self.paint_target().pop_layer();
+            return;
+        }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             let layer_primitives = std::mem::take(&mut self.layer_primitives);
@@ -245,7 +286,8 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        self.try_insert_primitive(Cow::Owned(primitive.into()));
+        self.paint_target()
+            .try_insert_primitive(Cow::Owned(primitive.into()));
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
@@ -327,50 +369,74 @@ impl Scene {
         on_child: &mut impl FnMut(&mut Self, C),
     ) {
         while let [operation, rest @ ..] = operations {
-            match operation {
-                PaintOperation::Primitive(primitive) => {
-                    self.try_insert_primitive(Cow::Borrowed(primitive));
-                    operations = rest;
+            operations = match operation {
+                PaintOperation::StartOverlay => {
+                    self.push_overlay();
+                    rest
                 }
-                PaintOperation::AnimatedSprite(sprite, animation) => {
-                    self.insert_animated_sprite(*sprite, *animation);
-                    operations = rest;
+                PaintOperation::EndOverlay => {
+                    self.pop_overlay();
+                    rest
                 }
-                PaintOperation::FlatLayer(header) => {
-                    let body_len = header.len as usize;
-                    if self.layer_stack.is_empty() {
-                        if body_len > 0 {
-                            let order = self.primitive_bounds.insert(
-                                header.bounds,
-                                header.max_kind,
-                                header.max_shared_kind,
-                            );
-                            for op in &rest[..body_len] {
-                                if let PaintOperation::Primitive(primitive) = op {
-                                    self.push_primitive(primitive, order);
-                                }
-                            }
-                        }
-                        // Skip the layer body and its matching trailing EndLayer.
-                        operations = &rest[body_len + 1..];
-                    } else {
-                        self.push_layer();
-                        operations = rest;
-                    }
-                }
-                PaintOperation::StartLayer => {
-                    self.push_layer();
-                    operations = rest;
-                }
-                PaintOperation::EndLayer => {
-                    self.pop_layer();
-                    operations = rest;
-                }
+                // A child replays through this scene, so it follows an open overlay too.
                 PaintOperation::Child(child) => {
                     on_child(self, *child);
-                    operations = rest;
+                    rest
+                }
+                _ => self.paint_target().replay_operation(operation, rest),
+            };
+        }
+    }
+
+    /// Replays one operation other than a child or an overlay boundary,
+    /// returning the operations after it.
+    fn replay_operation<'a, C>(
+        &mut self,
+        operation: &PaintOperation<C>,
+        rest: &'a [PaintOperation<C>],
+    ) -> &'a [PaintOperation<C>] {
+        match operation {
+            PaintOperation::Primitive(primitive) => {
+                self.try_insert_primitive(Cow::Borrowed(primitive));
+                rest
+            }
+            PaintOperation::AnimatedSprite(sprite, animation) => {
+                self.insert_animated_sprite(*sprite, *animation);
+                rest
+            }
+            PaintOperation::FlatLayer(header) => {
+                let body_len = header.len as usize;
+                if self.layer_stack.is_empty() {
+                    if body_len > 0 {
+                        let order = self.primitive_bounds.insert(
+                            header.bounds,
+                            header.max_kind,
+                            header.max_shared_kind,
+                        );
+                        for op in &rest[..body_len] {
+                            if let PaintOperation::Primitive(primitive) = op {
+                                self.push_primitive(primitive, order);
+                            }
+                        }
+                    }
+                    // Skip the layer body and its matching trailing EndLayer.
+                    &rest[body_len + 1..]
+                } else {
+                    self.push_layer();
+                    rest
                 }
             }
+            PaintOperation::StartLayer => {
+                self.push_layer();
+                rest
+            }
+            PaintOperation::EndLayer => {
+                self.pop_layer();
+                rest
+            }
+            PaintOperation::StartOverlay
+            | PaintOperation::EndOverlay
+            | PaintOperation::Child(_) => rest,
         }
     }
 
@@ -379,6 +445,11 @@ impl Scene {
         mut sprite: MonochromeSprite,
         mut animation: SpriteAnimation,
     ) {
+        if self.overlay_depth > 0 {
+            self.paint_target()
+                .insert_animated_sprite(sprite, animation);
+            return;
+        }
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
         if self.try_insert_primitive(Cow::Owned(sprite.into())) {
@@ -388,6 +459,10 @@ impl Scene {
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        debug_assert_eq!(self.overlay_depth, 0, "unbalanced scene overlays");
+        if let Some(overlay) = &mut self.overlay {
+            overlay.finish();
+        }
         let keys = &mut self.sort_keys;
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
@@ -580,6 +655,9 @@ pub(crate) enum PaintOperation<C = ()> {
     StartLayer,
     FlatLayer(FlatLayerHeader),
     EndLayer,
+    /// Until the matching `EndOverlay`, painting goes to the scene's overlay.
+    StartOverlay,
+    EndOverlay,
     Child(C),
 }
 

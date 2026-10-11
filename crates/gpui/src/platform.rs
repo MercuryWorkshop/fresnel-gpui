@@ -1510,6 +1510,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
+    /// Composite `scene` above the platform's own views in the window
+    /// (`Window::paint_overlay`), after a `draw` that presented.
+    fn draw_overlay(&self, _scene: &Scene) {}
+    /// Whether `draw_overlay` composites a separate layer. Without one,
+    /// `Window::paint_overlay` paints into the main scene.
+    fn has_overlay_layer(&self) -> bool {
+        false
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

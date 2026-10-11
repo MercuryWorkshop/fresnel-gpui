@@ -996,6 +996,24 @@ impl Frame {
     }
 
     #[inline]
+    pub(crate) fn push_overlay(&mut self) {
+        if self.records.is_at_root() {
+            self.scene.push_overlay();
+        } else {
+            self.records.push_overlay();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop_overlay(&mut self) {
+        if self.records.is_at_root() {
+            self.scene.pop_overlay();
+        } else {
+            self.records.pop_overlay();
+        }
+    }
+
+    #[inline]
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<crate::scene::Primitive>) {
         if self.records.is_at_root() {
             self.scene.insert_primitive(primitive);
@@ -4126,6 +4144,9 @@ impl Window {
         let outcome = self.platform_window.draw(&self.rendered_frame.scene);
         match outcome {
             crate::DrawOutcome::Presented => {
+                if let Some(overlay) = self.rendered_frame.scene.overlay() {
+                    self.platform_window.draw_overlay(overlay);
+                }
                 #[cfg(feature = "profiler")]
                 self.window_profiler.record_present(
                     present_start,
@@ -5152,6 +5173,25 @@ impl Window {
         self.rendered_frame.push_layer();
         let result = f(self);
         self.rendered_frame.pop_layer();
+        result
+    }
+
+    /// Paint what `f` paints into the window's overlay: a second layer the
+    /// platform composites above its own views (macOS: over native material
+    /// such as glass), where the platform has one; elsewhere into the scene
+    /// as usual. Hit-testing and focus are unaffected, only where the pixels
+    /// land.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_overlay<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+
+        if !self.platform_window.has_overlay_layer() {
+            return f(self);
+        }
+        self.rendered_frame.push_overlay();
+        let result = f(self);
+        self.rendered_frame.pop_overlay();
         result
     }
 
@@ -6697,6 +6737,10 @@ impl Window {
                     self.long_press_capture = None;
                 }
                 crate::TouchPhase::Started | crate::TouchPhase::Moved => {}
+                // Only scrolls carry the platform's momentum.
+                crate::TouchPhase::MomentumStarted
+                | crate::TouchPhase::MomentumMoved
+                | crate::TouchPhase::MomentumEnded => {}
             }
         }
 

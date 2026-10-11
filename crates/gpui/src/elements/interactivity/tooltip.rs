@@ -141,7 +141,10 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
                 TouchPhase::Started
                 | TouchPhase::Moved
                 | TouchPhase::Ended
-                | TouchPhase::Cancelled => {}
+                | TouchPhase::Cancelled
+                | TouchPhase::MomentumStarted
+                | TouchPhase::MomentumMoved
+                | TouchPhase::MomentumEnded => {}
             }
         }
     });

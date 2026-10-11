@@ -85,6 +85,7 @@ static mut WINDOW_CLASS: *const AnyClass = ptr::null();
 static mut PANEL_CLASS: *const AnyClass = ptr::null();
 static mut VIEW_CLASS: *const AnyClass = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const AnyClass = ptr::null();
+static mut OVERLAY_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_UNARCHIVER_CLASS: *const AnyClass = ptr::null();
 
@@ -211,6 +212,7 @@ unsafe fn build_classes() {
                 sel!(setFrameSize:),
                 set_frame_size as extern "C" fn(_, Sel, NSSize),
             );
+            decl.add_method(sel!(setFrame:), set_frame as extern "C" fn(_, Sel, NSRect));
             decl.add_method(
                 sel!(displayLayer:),
                 display_layer as extern "C" fn(_, Sel, *mut AnyObject),
@@ -279,6 +281,21 @@ unsafe fn build_classes() {
             );
             native_views::add_view_methods(&mut decl);
             crate::quick_look::add_view_methods(&mut decl);
+            decl.register()
+        };
+        // The window overlay's view (`Window::paint_overlay`): hosts the
+        // overlay renderer's layer above every other view in the window, and
+        // is never hit, so events go to gpui's own view beneath it.
+        OVERLAY_VIEW_CLASS = {
+            let mut decl = ClassBuilder::new(c"GPUIOverlayView", class!(NSView)).unwrap();
+            decl.add_method(
+                sel!(hitTest:),
+                overlay_hit_test as extern "C" fn(_, Sel, NSPoint) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(isOpaque),
+                overlay_is_opaque as extern "C" fn(_, Sel) -> Bool,
+            );
             decl.register()
         };
         BLURRED_VIEW_CLASS = {
@@ -372,9 +389,20 @@ extern "C" fn window_state_unarchiver_restoration_options(
     }
 }
 
-pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -> Point<Pixels> {
+extern "C" fn overlay_hit_test(_: &AnyObject, _: Sel, _: NSPoint) -> *mut AnyObject {
+    ptr::null_mut()
+}
+
+extern "C" fn overlay_is_opaque(_: &AnyObject, _: Sel) -> Bool {
+    Bool::NO
+}
+
+/// A point in window coordinates as gpui's: from the top left of gpui's view,
+/// whose left edge and top (in window coordinates) are `view`.
+pub(crate) fn convert_mouse_position(position: NSPoint, view: (Pixels, Pixels)) -> Point<Pixels> {
+    let (view_left, window_height) = view;
     point(
-        px(position.x as f32),
+        px(position.x as f32) - view_left,
         // macOS screen coordinates are relative to bottom left
         window_height - px(position.y as f32),
     )
@@ -672,6 +700,11 @@ struct MacWindowState {
     foreground_executor: ForegroundExecutor,
     native_window: *mut AnyObject,
     native_view: NonNull<AnyObject>,
+    /// The overlay (`Window::paint_overlay`): its view and renderer, made the
+    /// first time anything paints there.
+    overlay: Option<(Retained<NSView>, renderer::Renderer)>,
+    /// The view's size gpui last laid out at.
+    laid_out_size: Option<Size<Pixels>>,
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
     cursor_style: CursorStyle,
@@ -994,12 +1027,26 @@ impl MacWindowState {
         bounds_from_ns_rect(window_frame, screen.frame())
     }
 
+    /// gpui's view's size: the content view's, unless the view has been
+    /// placed inside another (a split view's pane).
     fn content_size(&self) -> Size<Pixels> {
-        let NSSize { width, height } = self
-            .native_window()
-            .contentView()
-            .map_or_default(|view| view.frame().size);
+        let NSSize { width, height } = self.view().bounds().size;
         size(px(width as f32), px(height as f32))
+    }
+
+    fn view(&self) -> &NSView {
+        // SAFETY: `native_view` is the window's live `GPUIView`, an `NSView`.
+        unsafe { self.native_view.cast::<NSView>().as_ref() }
+    }
+
+    /// gpui's view in window coordinates: its left edge and its top.
+    fn view_origin(&self) -> (Pixels, Pixels) {
+        let view = self.view();
+        let rect = view.convertRect_toView(view.bounds(), None);
+        (
+            px(rect.origin.x as f32),
+            px((rect.origin.y + rect.size.height) as f32),
+        )
     }
 
     fn scale_factor(&self) -> f32 {
@@ -1202,6 +1249,8 @@ impl MacWindow {
                     foreground_executor,
                     native_window,
                     native_view: native_view_ptr,
+                    overlay: None,
+                    laid_out_size: None,
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
                     cursor_style: CursorStyle::Arrow,
@@ -1513,6 +1562,10 @@ impl Drop for MacWindow {
         drop(this.accesskit_adapter.take());
         this.drawable.discard();
         this.renderer.destroy();
+        if let Some((view, overlay)) = this.overlay.take() {
+            overlay.destroy();
+            view.removeFromSuperview();
+        }
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
         match &mut this.frame_source {
@@ -1888,7 +1941,7 @@ impl PlatformWindow for MacWindow {
             .lock()
             .native_window()
             .mouseLocationOutsideOfEventStream();
-        convert_mouse_position(position, self.content_size().height)
+        convert_mouse_position(position, self.0.lock().view_origin())
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -2385,6 +2438,80 @@ impl PlatformWindow for MacWindow {
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
         gpui::DrawOutcome::Presented
+    }
+
+    fn has_overlay_layer(&self) -> bool {
+        true
+    }
+
+    /// The overlay, in its own layer above every view in the window: made on
+    /// first use, kept over gpui's view (wherever that view sits, since another
+    /// view may host it) and its size, and cleared when nothing paints there.
+    fn draw_overlay(&self, scene: &gpui::Scene) {
+        let mut this = self.0.lock();
+        if this.overlay.is_none() && scene.len() == 0 {
+            return;
+        }
+        // SAFETY: Platform windows are only used on the main thread.
+        let Some(parent) = (unsafe { this.view().superview() }) else {
+            return;
+        };
+        let frame = this.view().frame();
+        let scale = this.scale_factor();
+        if this.overlay.is_none() {
+            let renderer = match this.renderer.new_overlay() {
+                Ok(renderer) => renderer,
+                Err(error) => {
+                    log::error!("creating the window overlay's renderer: {error:#}");
+                    return;
+                }
+            };
+            // SAFETY: `OVERLAY_VIEW_CLASS` is an `NSView` subclass registered at
+            // startup, and `alloc`/`initWithFrame:` return an owned reference.
+            let view: Option<Retained<NSView>> = unsafe {
+                let view: *mut AnyObject = msg_send![OVERLAY_VIEW_CLASS, alloc];
+                let view: *mut AnyObject = msg_send![view, initWithFrame: frame];
+                Retained::from_raw(view.cast::<NSView>())
+            };
+            let Some(view) = view else {
+                log::error!("creating the window overlay's view failed");
+                return;
+            };
+            // Layer hosting: the layer before wantsLayer.
+            if let Some(layer) = renderer.layer() {
+                view.setLayer(Some(layer));
+            }
+            view.setWantsLayer(true);
+            this.overlay = Some((view, renderer));
+        }
+        let Some((view, renderer)) = this.overlay.as_mut() else {
+            return;
+        };
+        // Above everything, in gpui's view's parent, over its frame.
+        // SAFETY: Platform windows are only used on the main thread.
+        let is_topmost = unsafe { view.superview() }.as_deref() == Some(&*parent)
+            && parent.subviews().lastObject().as_deref() == Some(&**view);
+        if !is_topmost {
+            view.removeFromSuperview();
+            parent.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Above, None);
+        }
+        if view.frame() != frame {
+            view.setFrame(frame);
+        }
+        let drawable_size = gpui::size(
+            gpui::DevicePixels::from((frame.size.width * scale as f64).round() as i32),
+            gpui::DevicePixels::from((frame.size.height * scale as f64).round() as i32),
+        );
+        if let Some(layer) = renderer.layer() {
+            let current = layer.drawableSize();
+            if current.width as i32 != drawable_size.width.0
+                || current.height as i32 != drawable_size.height.0
+            {
+                layer.setContentsScale(scale as f64);
+                renderer.update_drawable_size(drawable_size);
+            }
+        }
+        renderer.draw(scene);
     }
 
     unsafe fn attach_native_view(
@@ -3138,8 +3265,8 @@ extern "C" fn handle_key_event(
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
 
-    let window_height = lock.content_size().height;
-    let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
+    let view = lock.view_origin();
+    let event = unsafe { platform_input_from_native(native_event, Some(view)) };
 
     let Some(event) = event else {
         return Bool::NO;
@@ -3259,7 +3386,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Rc::downgrade(&window_state);
     let mut lock = window_state.as_ref().lock();
-    let window_height = lock.content_size().height;
+    let view = lock.view_origin();
     let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
     if matches!(
         native_event_type,
@@ -3300,7 +3427,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     if lock.native_views.is_delivering_press_kept_by_gpui() {
         return;
     }
-    let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
+    let event = unsafe { platform_input_from_native(native_event, Some(view)) };
 
     if let Some(mut event) = event {
         // AppKit unhides the cursor on the next mouse movement; mirror that here.
@@ -3825,29 +3952,34 @@ extern "C" fn view_did_change_backing_properties(this: &AnyObject, _: Sel) {
 }
 
 extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
-    fn convert(value: NSSize) -> Size<Pixels> {
-        Size {
-            width: px(value.width as f32),
-            height: px(value.height as f32),
-        }
-    }
-
-    let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-
-    let new_size = convert(size);
-    let old_size = unsafe {
-        let old_frame: NSRect = msg_send![this, frame];
-        convert(old_frame.size)
-    };
-
-    if old_size == new_size {
-        return;
-    }
-
     unsafe {
         let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
     }
+    view_resized(this);
+}
+
+/// Auto Layout (a view placed inside another, as a split view's pane) sets the
+/// frame whole, and the frame may already hold the new size by the time a
+/// `setFrameSize:` arrives: both lead here.
+extern "C" fn set_frame(this: &AnyObject, _: Sel, frame: NSRect) {
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSView)), setFrame: frame];
+    }
+    view_resized(this);
+}
+
+/// The view's size changed (or might have): resize the drawable and tell
+/// gpui, once per size, compared with the size gpui last laid out at rather
+/// than the view's frame, which AppKit may already have updated.
+fn view_resized(this: &AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.as_ref().lock();
+
+    let new_size = lock.content_size();
+    if lock.laid_out_size == Some(new_size) {
+        return;
+    }
+    lock.laid_out_size = Some(new_size);
 
     let scale_factor = lock.scale_factor();
     let drawable_size = new_size.to_device_pixels(scale_factor);
@@ -4031,17 +4163,12 @@ extern "C" fn first_rect_for_character_range(
 }
 
 fn get_frame(this: &AnyObject) -> NSRect {
-    unsafe {
-        let state = get_window_state(this);
-        let lock = state.lock();
-        let mut frame = lock.native_window().frame();
-        let content_layout_rect: NSRect = msg_send![lock.native_window, contentLayoutRect];
-        let style_mask: NSWindowStyleMask = msg_send![lock.native_window, styleMask];
-        if !style_mask.contains(NSWindowStyleMask::FullSizeContentView) {
-            frame.origin.y -= frame.size.height - content_layout_rect.size.height;
-        }
-        frame
-    }
+    let state = unsafe { get_window_state(this) };
+    let lock = state.lock();
+    // gpui's view on screen (it need not fill the window).
+    let view = lock.view();
+    let in_window = view.convertRect_toView(view.bounds(), None);
+    lock.native_window().convertRectToScreen(in_window)
 }
 
 extern "C" fn insert_text(
@@ -4400,7 +4527,7 @@ fn drag_event_position(
     dragging_info: *mut AnyObject,
 ) -> Point<Pixels> {
     let drag_location: NSPoint = unsafe { msg_send![dragging_info, draggingLocation] };
-    convert_mouse_position(drag_location, window_state.lock().content_size().height)
+    convert_mouse_position(drag_location, window_state.lock().view_origin())
 }
 
 fn with_input_handler<F, R>(window: &AnyObject, f: F) -> Option<R>

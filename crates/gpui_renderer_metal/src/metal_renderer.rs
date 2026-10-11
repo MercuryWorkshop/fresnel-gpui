@@ -176,6 +176,28 @@ impl MetalRenderer {
         Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
     }
 
+    /// A renderer for this one's window overlay (`Window::paint_overlay`): its
+    /// own transparent `CAMetalLayer`, on the same device and drawing from the
+    /// same sprite atlas, since the scene's glyphs and images are tiles in it.
+    #[cfg(target_os = "macos")]
+    pub fn new_overlay(&self) -> Result<Self> {
+        let layer = CAMetalLayer::new();
+        Self::configure_layer(&layer, &self.device, true, false);
+        if let Some(main_layer) = &self.layer {
+            layer.setColorspace(main_layer.colorspace().as_deref());
+        }
+        // The overlay draws synchronously after the main scene presented, so
+        // it waits for a drawable rather than dropping its frame.
+        layer.setAllowsNextDrawableTimeout(false);
+        Self::new_internal_with_atlas(
+            self.device.clone(),
+            Some(layer),
+            false,
+            self.instance_buffer_pool.clone(),
+            Some(self.sprite_atlas.clone()),
+        )
+    }
+
     fn configure_layer(
         layer: &CAMetalLayer,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -251,6 +273,16 @@ impl MetalRenderer {
         layer: Option<Retained<CAMetalLayer>>,
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+    ) -> Result<Self> {
+        Self::new_internal_with_atlas(device, layer, opaque, instance_buffer_pool, None)
+    }
+
+    fn new_internal_with_atlas(
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        layer: Option<Retained<CAMetalLayer>>,
+        opaque: bool,
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        sprite_atlas: Option<Rc<MetalAtlas>>,
     ) -> Result<Self> {
         #[cfg(feature = "runtime_shaders")]
         let library = device
@@ -363,7 +395,8 @@ impl MetalRenderer {
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
+        let sprite_atlas = sprite_atlas
+            .unwrap_or_else(|| Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage)));
         let mut cache = ptr::null_mut();
         // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
         let status = unsafe {

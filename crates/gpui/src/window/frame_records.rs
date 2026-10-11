@@ -794,6 +794,26 @@ impl FrameRecords {
             .push(PaintOperation::EndLayer);
     }
 
+    /// Marks where painting into the overlay starts (`Window::paint_overlay`).
+    pub(crate) fn push_overlay(&mut self) {
+        self.push_overlay_boundary(PaintOperation::StartOverlay);
+    }
+
+    pub(crate) fn pop_overlay(&mut self) {
+        self.push_overlay_boundary(PaintOperation::EndOverlay);
+    }
+
+    fn push_overlay_boundary(&mut self, operation: PaintOperation<FrameRecordId>) {
+        let current = self.current;
+        // A flat layer replays only its primitives, so it can't hold a boundary.
+        if let Some((record_id, layer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            layer.invalidate();
+        }
+        self.records[current].paint_operations.push(operation);
+    }
+
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let primitive = primitive.into();
         let clipped_bounds = primitive.clipped_bounds();

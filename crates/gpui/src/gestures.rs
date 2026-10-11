@@ -864,6 +864,9 @@ impl TouchGestureRecognizer {
                 | TouchGestureState::LongPressing(_)
                 | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
+            // Only scrolls carry the platform's momentum, never a touch.
+            TouchPhase::MomentumStarted | TouchPhase::MomentumMoved | TouchPhase::MomentumEnded => {
+            }
         }
         recognized
     }

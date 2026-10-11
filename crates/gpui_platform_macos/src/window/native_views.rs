@@ -806,7 +806,7 @@ fn hit_test_native_view(
     if !lock.native_views.is_showing_any() || lock.native_views.delivering_press_kept_by_gpui {
         return None;
     }
-    let position = convert_mouse_position(position_in_window, lock.content_size().height);
+    let position = convert_mouse_position(position_in_window, lock.view_origin());
     let mut callback = lock.native_views.hit_test_callback.take()?;
     drop(lock);
     let id = callback(position);
@@ -919,10 +919,10 @@ extern "C" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
                     let mut lock = window_state.try_lock()?;
                     lock.native_views
                         .take_button_pressed_in_view(button)
-                        .then(|| lock.content_size().height)
+                        .then(|| lock.view_origin())
                 })
                 .flatten()
-                .and_then(|window_height| platform_input_from_native(event, Some(window_height)));
+                .and_then(|view| platform_input_from_native(event, Some(view)));
             let _: () = msg_send![super(this, superclass), sendEvent: event];
             if let Some(release) = release {
                 pass_input_to_gpui(&window_state, release);
@@ -930,14 +930,14 @@ extern "C" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
             return;
         }
         let button: isize = msg_send![event, buttonNumber];
-        let window_height = {
+        let view = {
             let mut lock = window_state.lock();
             lock.native_views.clicked = clicked;
-            lock.content_size().height
+            lock.view_origin()
         };
         // GPUI goes first, so that focus it moves in response, such as a dismissed
         // popover restoring focus, doesn't take keyboard input back from the view.
-        let kept_by_gpui = platform_input_from_native(event, Some(window_height))
+        let kept_by_gpui = platform_input_from_native(event, Some(view))
             .is_some_and(|mouse_down| gpui_keeps_press(&window_state, mouse_down));
         {
             let mut lock = window_state.lock();
@@ -1157,9 +1157,9 @@ unsafe fn key_down_for_native_view(
         }
         let first_responder: *mut AnyObject = msg_send![window, firstResponder];
         lock.native_views.containing(first_responder)?;
-        let window_height = lock.content_size().height;
+        let view = lock.view_origin();
         drop(lock);
-        match platform_input_from_native(event, Some(window_height))? {
+        match platform_input_from_native(event, Some(view))? {
             PlatformInput::KeyDown(key_down) => Some(key_down),
             _ => None,
         }
