@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ops::Range,
     rc::Rc,
     slice,
@@ -10,9 +11,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, Corners, DevicePixels, ExternalTextureId,
+    GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile,
+    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, SharedTextureImage, Size,
+    SubpixelSprite, TileId, Underline, WindowBackgroundAppearance, point, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -23,7 +26,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -41,10 +44,10 @@ use windows::{
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
                 ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-                ID3DUserDefinedAnnotation,
+                ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext1,
+                ID3D11DeviceContext4, ID3D11Fence, ID3D11PixelShader, ID3D11RasterizerState,
+                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -113,6 +116,10 @@ pub struct D3D11Renderer {
     width: u32,
     height: u32,
 
+    /// Textures imported from other processes, by `ExternalTextureId`.
+    external: HashMap<u64, ExternalTexture>,
+    next_external: u64,
+
     /// Whether we want to skip drwaing due to device lost events.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
@@ -148,6 +155,48 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
+/// Another process's shared texture: the handles it was imported from, and
+/// what they open as on the current device (reopened after a device loss).
+struct ExternalTexture {
+    image: SharedTextureImage,
+    opened: Option<OpenedExternalTexture>,
+}
+
+struct OpenedExternalTexture {
+    view: [Option<ID3D11ShaderResourceView>; 1],
+    fence: Option<ID3D11Fence>,
+}
+
+impl OpenedExternalTexture {
+    /// Open the producer's texture (and fence) on `device`. No copy: the view
+    /// samples the producer's own allocation.
+    fn open(device: &ID3D11Device, image: &SharedTextureImage) -> Result<Self> {
+        let device1: ID3D11Device1 = device.cast().context("the device has no ID3D11Device1")?;
+        let texture: ID3D11Texture2D =
+            unsafe { device1.OpenSharedResource1(HANDLE(image.texture as *mut _)) }
+                .context("OpenSharedResource1 for the shared texture")?;
+        let mut view = None;
+        unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
+            .context("a shader resource view of the shared texture")?;
+        let fence = match image.fence {
+            Some(handle) => {
+                let device5: ID3D11Device5 = device
+                    .cast()
+                    .context("the device has no ID3D11Device5 (shared fences)")?;
+                let mut fence: Option<ID3D11Fence> = None;
+                unsafe { device5.OpenSharedFence(HANDLE(handle as *mut _), &mut fence) }
+                    .context("OpenSharedFence for the shared texture's fence")?;
+                fence
+            }
+            None => None,
+        };
+        Ok(Self {
+            view: [view],
+            fence,
+        })
+    }
+}
+
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
@@ -159,6 +208,10 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    /// The polychrome pipeline again, with its own instance buffer: imported
+    /// textures draw one at a time mid-scene, and sharing `poly_sprites`'
+    /// buffer would overwrite the scene's sprites it holds.
+    surfaces: PipelineState<PolychromeSprite>,
 }
 
 struct DirectXGlobalElements {
@@ -301,6 +354,8 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
+            external: HashMap::new(),
+            next_external: 1,
             skip_draws: false,
         })
     }
@@ -437,6 +492,10 @@ impl D3D11Renderer {
                 .context("Failed to report live objects after device lost")
                 .log_err();
         }
+        // Opened on the lost device; the next draw opens them on the new one.
+        for external in self.external.values_mut() {
+            external.opened = None;
+        }
 
         self.resources.take();
         self.direct_composition.take();
@@ -560,7 +619,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(scene, range),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -837,6 +896,19 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.surfaces.is_empty() {
+            let sprites = scene
+                .surfaces
+                .iter()
+                .map(surface_sprite)
+                .collect::<Vec<_>>();
+            self.pipelines.surfaces.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &sprites,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -982,9 +1054,79 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
+    pub fn import_shared_texture(
+        &mut self,
+        image: &SharedTextureImage,
+    ) -> Result<ExternalTextureId> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let opened = OpenedExternalTexture::open(&devices.device, image)?;
+        let id = self.next_external;
+        self.next_external += 1;
+        self.external.insert(
+            id,
+            ExternalTexture {
+                image: *image,
+                opened: Some(opened),
+            },
+        );
+        Ok(ExternalTextureId(id))
+    }
+
+    pub fn release_external_texture(&mut self, id: ExternalTextureId) {
+        self.external.remove(&id.0);
+    }
+
+    /// Imported textures, each sampled in place through the polychrome
+    /// sprite shader, behind a GPU-side wait for its frame's fence value.
+    /// Their sprites were uploaded with the scene, one per surface.
+    fn draw_surfaces(&mut self, scene: &Scene, range: Range<usize>) -> Result<()> {
+        if range.is_empty() {
             return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let batch_params_buffer = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        for index in range {
+            let Some(surface) = scene.surfaces.get(index) else {
+                continue;
+            };
+            let Some(external) = self.external.get_mut(&surface.texture.0) else {
+                continue;
+            };
+            let opened = match &mut external.opened {
+                Some(opened) => opened,
+                opened @ None => {
+                    match OpenedExternalTexture::open(&devices.device, &external.image) {
+                        Ok(reopened) => opened.insert(reopened),
+                        Err(error) => {
+                            log::error!("reopening a shared texture: {error:#}");
+                            self.external.remove(&surface.texture.0);
+                            continue;
+                        }
+                    }
+                }
+            };
+            if surface.fence_wait > 0
+                && let Some(fence) = &opened.fence
+            {
+                let context4: ID3D11DeviceContext4 = devices
+                    .device_context
+                    .cast()
+                    .context("the device context has no ID3D11DeviceContext4 (fence waits)")?;
+                unsafe { context4.Wait(fence, surface.fence_wait) }
+                    .context("queueing the shared texture's fence wait")?;
+            }
+            self.pipelines.surfaces.draw_range_with_texture(
+                &devices.device_context,
+                &opened.view,
+                batch_params_buffer,
+                slice::from_ref(&self.globals.sampler),
+                index as u32,
+                1,
+            )?;
         }
         Ok(())
     }
@@ -1157,6 +1299,14 @@ impl DirectXRenderPipelines {
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::PolychromeSprite,
+            1,
+            create_blend_state(device)?,
+        )?;
+
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
@@ -1168,6 +1318,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1506,6 +1657,33 @@ fn create_direct_composition(
 }
 
 /// The color a window's frame starts from before the scene is drawn.
+/// An imported texture stretched over a surface's bounds: a polychrome sprite
+/// whose tile is the texture's visible part, drawn with the texture bound in
+/// place of an atlas page.
+fn surface_sprite(surface: &PaintSurface) -> PolychromeSprite {
+    PolychromeSprite {
+        order: surface.order,
+        pad: 0,
+        grayscale: false.into(),
+        opacity: 1.0,
+        bounds: surface.bounds,
+        content_mask: surface.content_mask,
+        corner_radii: Corners::default(),
+        tile: AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: point(DevicePixels(0), DevicePixels(0)),
+                size: surface.source,
+            },
+        },
+    }
+}
+
 fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
     match background_appearance {
         WindowBackgroundAppearance::Opaque => [1.0f32; 4],

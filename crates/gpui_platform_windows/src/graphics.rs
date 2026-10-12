@@ -144,4 +144,24 @@ impl GraphicsRenderer {
             Self::Unrendered => None,
         }
     }
+    pub(crate) fn import_shared_texture(
+        &mut self,
+        _image: &gpui::SharedTextureImage,
+    ) -> Result<gpui::ExternalTextureId> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.import_shared_texture(_image),
+            #[cfg(test)]
+            Self::Unrendered => anyhow::bail!("this window has no renderer"),
+        }
+    }
+
+    pub(crate) fn release_external_texture(&mut self, _id: gpui::ExternalTextureId) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.release_external_texture(_id),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
 }

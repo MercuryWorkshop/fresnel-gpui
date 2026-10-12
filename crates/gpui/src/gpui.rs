@@ -249,6 +249,8 @@ pub use platform::ActivationPolicy;
 pub use platform::DmabufImage;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
+#[cfg(target_os = "windows")]
+pub use platform::SharedTextureImage;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use platform::ThreadedDispatcher;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
