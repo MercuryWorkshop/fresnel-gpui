@@ -33,6 +33,7 @@ use objc2_metal::{
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
@@ -147,6 +148,9 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// Textures over other processes' IOSurfaces, by `ExternalTextureId`.
+    external_textures: HashMap<u64, Retained<ProtocolObject<dyn MTLTexture>>>,
+    next_external_texture_id: u64,
 }
 
 impl MetalRenderer {
@@ -436,7 +440,53 @@ impl MetalRenderer {
             core_video_texture_cache,
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
+            external_textures: HashMap::default(),
+            next_external_texture_id: 1,
         })
+    }
+
+    /// Wrap another process's IOSurface as a texture `paint_external_texture`
+    /// draws. Nothing is copied: the texture is the surface's memory.
+    #[cfg(target_os = "macos")]
+    pub fn import_iosurface(
+        &mut self,
+        image: &gpui::IoSurfaceImage,
+    ) -> Result<gpui::ExternalTextureId> {
+        anyhow::ensure!(!image.surface.is_null(), "no IOSurface");
+        anyhow::ensure!(image.width > 0 && image.height > 0, "an empty IOSurface");
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
+        unsafe {
+            descriptor.setWidth(image.width as usize);
+            descriptor.setHeight(image.height as usize);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::ShaderRead);
+        // Like the atlas, only Apple GPUs can create shared textures on macOS.
+        descriptor.setStorageMode(if self.is_apple_gpu {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        });
+        // SAFETY: `image.surface` is a live `IOSurfaceRef` the caller holds a
+        // reference to; the texture retains it. Plane 0 of a BGRA8 surface.
+        let texture: Option<Retained<ProtocolObject<dyn MTLTexture>>> = unsafe {
+            objc2::msg_send![
+                &*self.device,
+                newTextureWithDescriptor: &*descriptor,
+                iosurface: image.surface,
+                plane: 0usize
+            ]
+        };
+        let texture = texture.context("Metal refused the IOSurface")?;
+        let id = self.next_external_texture_id;
+        self.next_external_texture_id += 1;
+        self.external_textures.insert(id, texture);
+        Ok(gpui::ExternalTextureId(id))
+    }
+
+    pub fn release_external_texture(&mut self, id: gpui::ExternalTextureId) {
+        self.external_textures.remove(&id.0);
     }
 
     pub fn layer(&self) -> Option<&CAMetalLayer> {
@@ -581,7 +631,8 @@ impl MetalRenderer {
             &self.instance_buffer_pool,
             self.is_unified_memory,
         )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
+        let instance_bindings = write_instances(scene, &self.external_textures, &mut writer)
+            .with_context(|| {
             format!(
                 "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
                 scene.paths.len(),
@@ -1235,6 +1286,51 @@ impl MetalRenderer {
         }
     }
 
+    fn draw_external_surface(
+        &self,
+        surface: &PaintSurface,
+        index: usize,
+        instance_bindings: &InstanceBindings,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        let Some(texture) = self.external_textures.get(&surface.texture.0) else {
+            return;
+        };
+        let texture_size = size(
+            DevicePixels(texture.width() as i32),
+            DevicePixels(texture.height() as i32),
+        );
+        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
+        // SAFETY: The sprite at `index` was written for this surface with the shader's
+        // layout. Metal retains the buffer and texture until the frame completes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.external_surfaces.buffer),
+                instance_bindings.external_surfaces.offset,
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&texture_size).cast(),
+                mem::size_of_val(&texture_size),
+                SpriteInputIndex::AtlasTextureSize as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.external_surfaces.buffer),
+                instance_bindings.external_surfaces.offset,
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder
+                .setFragmentTexture_atIndex(Some(texture), SpriteInputIndex::AtlasTexture as usize);
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                1,
+                index,
+            );
+        }
+    }
+
     fn draw_surfaces(
         &mut self,
         surfaces: &[PaintSurface],
@@ -1247,19 +1343,26 @@ impl MetalRenderer {
             return Ok(());
         }
 
-        command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
-        // SAFETY: The SurfaceBounds instances match the shader layout and slot.
-        // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
-        unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.surfaces.buffer),
-                instance_bindings.surfaces.offset,
-                SurfaceInputIndex::Surfaces as usize,
-            );
-        }
-
         for (index, surface) in surfaces.iter().enumerate() {
-            let image_buffer = &surface.image_buffer;
+            let Some(image_buffer) = &surface.image_buffer else {
+                self.draw_external_surface(
+                    surface,
+                    first_surface + index,
+                    instance_bindings,
+                    command_encoder,
+                );
+                continue;
+            };
+            command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+            // SAFETY: The SurfaceBounds instances match the shader layout and slot.
+            // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
+            unsafe {
+                command_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&instance_bindings.surfaces.buffer),
+                    instance_bindings.surfaces.offset,
+                    SurfaceInputIndex::Surfaces as usize,
+                );
+            }
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
@@ -1478,10 +1581,17 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
+    /// One sprite per `scene.surfaces` entry, in the same order, for those
+    /// that draw an imported texture.
+    external_surfaces: InstanceBinding,
     native_views: InstanceBinding,
 }
 
-fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+fn write_instances(
+    scene: &Scene,
+    external_textures: &HashMap<u64, Retained<ProtocolObject<dyn MTLTexture>>>,
+    writer: &mut InstanceBufferWriter,
+) -> Result<InstanceBindings> {
     let mut path_paints = Vec::with_capacity(scene.paths.len());
     let mut path_curves = Vec::new();
     let mut path_tiles = Vec::new();
@@ -1501,6 +1611,12 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             bounds: surface.bounds,
             content_mask: surface.content_mask,
         }))?,
+        external_surfaces: writer.write_iter(
+            scene
+                .surfaces
+                .iter()
+                .map(|surface| external_surface_sprite(surface, external_textures)),
+        )?,
         native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
             SurfaceBounds {
                 bounds: native_view.bounds,
@@ -1508,6 +1624,50 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             }
         }))?,
     })
+}
+
+/// An imported texture stretched over a surface's bounds: a polychrome sprite
+/// whose tile is the texture's visible part, drawn with the texture bound in
+/// place of an atlas page. A video frame, or a texture this renderer didn't
+/// import (the overlay's), keeps its slot but is not drawn.
+fn external_surface_sprite(
+    surface: &PaintSurface,
+    external_textures: &HashMap<u64, Retained<ProtocolObject<dyn MTLTexture>>>,
+) -> gpui::PolychromeSprite {
+    let (texture_width, texture_height) = external_textures
+        .get(&surface.texture.0)
+        .map_or((1, 1), |texture| {
+            (texture.width() as i32, texture.height() as i32)
+        });
+    let visible_width = surface.source.width.0.clamp(0, texture_width);
+    let visible_height = surface.source.height.0.clamp(0, texture_height);
+    // An empty source means the whole texture.
+    let (visible_width, visible_height) = if visible_width == 0 || visible_height == 0 {
+        (texture_width, texture_height)
+    } else {
+        (visible_width, visible_height)
+    };
+    gpui::PolychromeSprite {
+        order: surface.order,
+        pad: 0,
+        grayscale: false.into(),
+        opacity: 1.0,
+        bounds: surface.bounds,
+        content_mask: surface.content_mask,
+        corner_radii: Default::default(),
+        tile: gpui::AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: gpui::AtlasTextureKind::Polychrome,
+            },
+            tile_id: gpui::TileId(0),
+            padding: 0,
+            bounds: Bounds::new(
+                gpui::point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(visible_width), DevicePixels(visible_height)),
+            ),
+        },
+    }
 }
 
 struct InstanceBufferWriter {
@@ -1922,7 +2082,9 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
-            image_buffer: image_buffer.clone(),
+            image_buffer: Some(image_buffer.clone()),
+            texture: gpui::ExternalTextureId(0),
+            source: Size::default(),
         });
         drop(image_buffer);
         scene.finish();

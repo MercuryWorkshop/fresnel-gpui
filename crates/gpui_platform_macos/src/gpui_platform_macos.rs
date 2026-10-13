@@ -30,6 +30,7 @@ pub mod metal_renderer {
 mod platform;
 mod window;
 mod window_appearance;
+mod writing_tools;
 
 use objc2::{
     Encode, Encoding, RefEncode,

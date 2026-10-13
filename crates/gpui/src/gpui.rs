@@ -247,6 +247,8 @@ pub use path::{
 pub use platform::ActivationPolicy;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use platform::DmabufImage;
+#[cfg(target_os = "macos")]
+pub use platform::IoSurfaceImage;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
 #[cfg(target_os = "windows")]

@@ -1299,14 +1299,15 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    /// A video frame ([`crate::Window::paint_surface`]); `None` for an
+    /// imported texture.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
-    /// A texture the platform imported from outside (a dma-buf, on Linux).
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub image_buffer: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
+    /// A texture the platform imported from outside (a dma-buf on Linux, a
+    /// shared texture on Windows, an IOSurface on macOS).
     pub texture: crate::ExternalTextureId,
     /// How much of the texture to show, from its top left (a producer may
     /// render a frame smaller than the buffer it allocated).
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub source: crate::Size<crate::DevicePixels>,
     /// The imported fence value to wait for (on the GPU) before sampling; 0
     /// for none.
