@@ -674,7 +674,12 @@ impl X11WindowState {
                 | xinput::XIEventMask::BUTTON_PRESS
                 | xinput::XIEventMask::BUTTON_RELEASE
                 | xinput::XIEventMask::ENTER
-                | xinput::XIEventMask::LEAVE;
+                | xinput::XIEventMask::LEAVE
+                // Touchscreens (XI 2.2): the pointer events the server
+                // emulates for the first finger are then skipped (client.rs).
+                | xinput::XIEventMask::TOUCH_BEGIN
+                | xinput::XIEventMask::TOUCH_UPDATE
+                | xinput::XIEventMask::TOUCH_END;
             if supports_xinput_gestures {
                 // x11rb 0.13 doesn't define XIEventMask constants for gesture
                 // events, so we construct them from the event opcodes (each

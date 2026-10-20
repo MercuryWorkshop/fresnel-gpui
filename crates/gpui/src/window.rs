@@ -1057,6 +1057,9 @@ pub struct Window {
     #[cfg(feature = "input-latency-histogram")]
     input_latency_tracker: InputLatencyTracker,
     last_input_modality: InputModality,
+    /// Raw touches become clicks, pans, long presses and pinches here
+    /// (`gesture_arena`).
+    touch_recognizer: crate::gesture_arena::TouchRecognizer,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
@@ -1765,6 +1768,7 @@ impl Window {
             #[cfg(feature = "input-latency-histogram")]
             input_latency_tracker: InputLatencyTracker::new()?,
             last_input_modality: InputModality::Mouse,
+            touch_recognizer: crate::gesture_arena::TouchRecognizer::new(crate::GestureTuning::default()),
             refreshing: false,
             activation_observers: SubscriberSet::new(),
             focus: None,
@@ -4820,6 +4824,10 @@ self.next_frame.target_scene().insert_primitive(primitive);
             self.refresh();
         }
 
+        if let PlatformInput::Touch(touch) = &event {
+            return self.dispatch_touch(touch.clone(), cx);
+        }
+
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.
@@ -4931,6 +4939,47 @@ self.next_frame.target_scene().insert_primitive(primitive);
             propagate: cx.propagate_event,
             default_prevented: self.default_prevented,
         }
+    }
+
+    /// A raw touch: through the window's gesture arena (`gesture_arena`), and
+    /// what it recognizes dispatched as the platform's own mouse events are,
+    /// each synthesized press followed by its release.
+    fn dispatch_touch(&mut self, touch: crate::TouchEvent, cx: &mut App) -> DispatchEventResult {
+        let recognized = self.touch_recognizer.feed(&touch, std::time::Instant::now(), self.modifiers);
+        if let Some(generation) = recognized.arm_long_press {
+            let handle = self.handle;
+            let delay = self.touch_recognizer.tuning.long_press_duration;
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = handle.update(cx, |_, window, cx| window.touch_long_press_due(generation, cx));
+            })
+            .detach();
+        }
+        let result = self.dispatch_synthesized(recognized.events, cx);
+        self.last_input_modality = InputModality::Touch;
+        result
+    }
+
+    /// The long-press timer armed by `dispatch_touch` fired.
+    fn touch_long_press_due(&mut self, generation: u64, cx: &mut App) {
+        let events = self.touch_recognizer.long_press_due(generation, self.modifiers);
+        self.dispatch_synthesized(events, cx);
+        self.last_input_modality = InputModality::Touch;
+    }
+
+    fn dispatch_synthesized(&mut self, events: Vec<PlatformInput>, cx: &mut App) -> DispatchEventResult {
+        let mut result = DispatchEventResult { propagate: true, default_prevented: false };
+        for event in events {
+            let release = match &event {
+                PlatformInput::MouseDown(down) => Some(crate::gesture_arena::release(down)),
+                _ => None,
+            };
+            result = self.dispatch_event(event, cx);
+            if let Some(release) = release {
+                result = self.dispatch_event(release, cx);
+            }
+        }
+        result
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {

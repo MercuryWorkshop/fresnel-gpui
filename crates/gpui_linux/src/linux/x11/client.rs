@@ -774,6 +774,25 @@ impl X11Client {
         }
     }
 
+    /// A touchscreen contact (XI 2.2), to the window's gesture arena.
+    fn handle_touch(&self, event: &xinput::TouchBeginEvent, phase: gpui::TouchPhase) -> Option<()> {
+        let window = self.get_window(event.event)?;
+        let mut state = self.0.borrow_mut();
+        state.modifiers = modifiers_from_xinput_info(event.mods);
+        let position = point(
+            px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
+            px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+        );
+        drop(state);
+        window.handle_input(PlatformInput::Touch(gpui::TouchEvent {
+            id: gpui::TouchId(event.detail as u64),
+            phase,
+            position,
+            force: None,
+        }));
+        Some(())
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
@@ -1133,6 +1152,9 @@ impl X11Client {
                 });
             }
             Event::XinputButtonPress(event) => {
+                if pointer_emulated(event.flags) {
+                    return Some(());
+                }
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
 
@@ -1210,6 +1232,9 @@ impl X11Client {
                 }
             }
             Event::XinputButtonRelease(event) => {
+                if pointer_emulated(event.flags) {
+                    return Some(());
+                }
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 let modifiers = modifiers_from_xinput_info(event.mods);
@@ -1235,6 +1260,9 @@ impl X11Client {
                 }
             }
             Event::XinputMotion(event) => {
+                if pointer_emulated(event.flags) {
+                    return Some(());
+                }
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 state.restore_cursor_after_hide();
@@ -1347,6 +1375,9 @@ impl X11Client {
                     reset_pointer_device_scroll_positions(pointer);
                 }
             }
+            Event::XinputTouchBegin(event) => self.handle_touch(&event, gpui::TouchPhase::Started)?,
+            Event::XinputTouchUpdate(event) => self.handle_touch(&event, gpui::TouchPhase::Moved)?,
+            Event::XinputTouchEnd(event) => self.handle_touch(&event, gpui::TouchPhase::Ended)?,
             Event::XinputGesturePinchBegin(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
@@ -3118,4 +3149,10 @@ mod tests {
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
     }
+}
+
+/// The server's pointer emulation of a touch: the same finger arrives as
+/// touch events too, and those are the ones acted on.
+fn pointer_emulated(flags: xinput::PointerEventFlags) -> bool {
+    flags.contains(xinput::PointerEventFlags::POINTER_EMULATED)
 }

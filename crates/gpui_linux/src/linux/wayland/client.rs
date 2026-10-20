@@ -32,7 +32,7 @@ use wayland_client::protocol::{
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_touch,
         wl_shm_pool, wl_surface,
     },
 };
@@ -308,6 +308,10 @@ pub(crate) struct WaylandClientState {
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    /// Each finger down, by the seat's touch id: the window it landed on and
+    /// where it last was (an `Up` carries no position).
+    touches: HashMap<i32, (WaylandWindowStatePtr, Point<Pixels>)>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -778,6 +782,8 @@ impl WaylandClient {
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
+            wl_touch: None,
+            touches: HashMap::default(),
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -1600,6 +1606,68 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                let touch = seat.get_touch(qh, ());
+                if let Some(wl_touch) = state.wl_touch.take() {
+                    wl_touch.release();
+                }
+                state.touches.clear();
+                state.wl_touch = Some(touch);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use gpui::{TouchEvent, TouchId};
+
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        // Surface-local coordinates are logical, as the pointer's are.
+        let touch = |id: i32, phase: TouchPhase, position: Point<Pixels>| {
+            PlatformInput::Touch(TouchEvent { id: TouchId(id as u32 as u64), phase, position, force: None })
+        };
+        match event {
+            wl_touch::Event::Down { serial, surface, id, x, y, .. } => {
+                let position = point(px(x as f32), px(y as f32));
+                // Requests that cite an input serial (popup grabs, activation)
+                // accept a touch's as they do a button's.
+                state.serial_tracker.update(SerialKind::MousePress, serial);
+                let Some(window) = get_window(&mut state, &surface.id()) else { return };
+                state.touches.insert(id, (window.clone(), position));
+                drop(state);
+                window.handle_input(touch(id, TouchPhase::Started, position));
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let position = point(px(x as f32), px(y as f32));
+                let Some((window, last)) = state.touches.get_mut(&id) else { return };
+                *last = position;
+                let window = window.clone();
+                drop(state);
+                window.handle_input(touch(id, TouchPhase::Moved, position));
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let Some((window, position)) = state.touches.remove(&id) else { return };
+                drop(state);
+                window.handle_input(touch(id, TouchPhase::Ended, position));
+            }
+            wl_touch::Event::Cancel => {
+                let touches: Vec<_> = state.touches.drain().collect();
+                drop(state);
+                for (id, (window, position)) in touches {
+                    window.handle_input(touch(id, TouchPhase::Cancelled, position));
+                }
+            }
+            // Frame groups the above; shape and orientation are not used.
+            _ => {}
         }
     }
 }
