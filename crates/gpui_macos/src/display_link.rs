@@ -267,6 +267,12 @@ impl WindowFrameSource {
             unsubscribe(display_id, subscriber_id);
         }
     }
+
+    /// The source the display link merges its ticks into: merging into it
+    /// by hand asks for one frame, subscribed or not.
+    pub fn requests(&self) -> DispatchRetained<DispatchSource> {
+        self.frame_requests.clone()
+    }
 }
 
 impl Drop for WindowFrameSource {

@@ -921,6 +921,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
     fn completed_frame(&self) {}
+    /// The window has had nothing to draw or present for a while. A platform
+    /// that paces frames with a clock of its own (a display link) may stop it
+    /// until the waker from [`Self::frame_waker`] runs; an idle window would
+    /// otherwise wake the CPU at the display's refresh rate for nothing.
+    fn pause_frames(&self) {}
+    /// Called whenever the window needs frames again after `pause_frames`:
+    /// it was invalidated, a next-frame callback was registered, or a drawn
+    /// frame awaits presentation. It must be cheap while frames aren't paused.
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        None
+    }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 

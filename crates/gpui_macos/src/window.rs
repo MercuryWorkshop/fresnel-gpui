@@ -23,7 +23,7 @@ use cocoa::{
         NSUserDefaults,
     },
 };
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchRetained, DispatchSource};
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalPaths,
     FileDropEvent, ForegroundExecutor, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent,
@@ -68,13 +68,34 @@ use std::{
     ptr::{self, NonNull},
     rc::Rc,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 const WINDOW_STATE_IVAR: &str = "windowState";
+
+/// Shared with the window's frame waker, which can't take the window state's
+/// lock: it runs whenever the window is invalidated, and the state may
+/// already be locked further up the stack.
+#[derive(Default)]
+struct FramePause {
+    paused: AtomicBool,
+    requests: OnceLock<DispatchRetained<DispatchSource>>,
+}
+
+impl FramePause {
+    fn wake(&self) {
+        if self.paused.load(Ordering::Relaxed)
+            && let Some(requests) = self.requests.get()
+        {
+            // `step` sees the pause, resubscribes to the display link and
+            // runs a frame straight away.
+            requests.merge_data(1);
+        }
+    }
+}
 
 static mut WINDOW_CLASS: *const Class = ptr::null();
 static mut PANEL_CLASS: *const Class = ptr::null();
@@ -528,6 +549,7 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: Option<WindowFrameSource>,
+    frame_pause: Arc<FramePause>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -690,6 +712,7 @@ impl MacWindowState {
 
     fn start_display_link(&mut self) {
         self.stop_display_link();
+        self.frame_pause.paused.store(false, Ordering::Relaxed);
         unsafe {
             if !self
                 .native_window
@@ -704,10 +727,13 @@ impl MacWindowState {
             return;
         };
         let data = self.native_view.as_ptr() as *mut c_void;
-        self.frame_source
-            .get_or_insert_with(|| WindowFrameSource::new(data, step))
-            .start(display_id)
-            .log_err();
+        let frame_source = self
+            .frame_source
+            .get_or_insert_with(|| WindowFrameSource::new(data, step));
+        self.frame_pause
+            .requests
+            .get_or_init(|| frame_source.requests());
+        frame_source.start(display_id).log_err();
     }
 
     fn stop_display_link(&mut self) {
@@ -937,6 +963,7 @@ impl MacWindow {
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
                 frame_source: None,
+                frame_pause: Arc::default(),
                 renderer: renderer::new_renderer(
                     renderer_context,
                     native_window as *mut _,
@@ -1830,6 +1857,17 @@ impl PlatformWindow for MacWindow {
 
     fn has_overlay_layer(&self) -> bool {
         true
+    }
+
+    fn pause_frames(&self) {
+        let mut this = self.0.lock();
+        this.stop_display_link();
+        this.frame_pause.paused.store(true, Ordering::Relaxed);
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frame_pause = self.0.lock().frame_pause.clone();
+        Some(Rc::new(move || frame_pause.wake()))
     }
 
     /// The overlay, in its own layer above every view in the window: made on
@@ -2823,6 +2861,10 @@ extern "C" fn step(view: *mut c_void) {
     let view = view as id;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+
+    if lock.frame_pause.paused.load(Ordering::Relaxed) {
+        lock.start_display_link();
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         drop(lock);

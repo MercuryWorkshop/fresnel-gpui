@@ -83,6 +83,12 @@ pub const DEFAULT_ADDITIONAL_WINDOW_SIZE: Size<Pixels> = Size {
     height: Pixels(750.),
 };
 
+/// How long a window goes without drawing or presenting before the platform
+/// may pause its frames. Pausing and resuming each cost a display-link
+/// subscription, so the short gaps of an animation stepped by a timer (a
+/// spinner at 30 frames a second, say) shouldn't pause it.
+const FRAMES_IDLE_PAUSE: Duration = Duration::from_millis(250);
+
 /// Represents the two different phases when dispatching events.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DispatchPhase {
@@ -120,6 +126,7 @@ struct WindowInvalidatorInner {
     pub dirty_views: FxHashSet<EntityId>,
     pub update_count: usize,
     pub frame_dirty: FrameDirtyAccumulator,
+    pub frame_waker: Option<Rc<dyn Fn()>>,
 }
 
 /// Per-frame invalidation bookkeeping, drained at draw time and emitted to the
@@ -146,7 +153,21 @@ impl WindowInvalidator {
                 dirty_views: FxHashSet::default(),
                 update_count: 0,
                 frame_dirty: FrameDirtyAccumulator::default(),
+                frame_waker: None,
             })),
+        }
+    }
+
+    pub fn set_frame_waker(&self, frame_waker: Option<Rc<dyn Fn()>>) {
+        self.inner.borrow_mut().frame_waker = frame_waker;
+    }
+
+    /// Tells the platform frames are needed again, in case it paused them
+    /// (`PlatformWindow::pause_frames`).
+    pub fn wake_frames(&self) {
+        let frame_waker = self.inner.borrow().frame_waker.clone();
+        if let Some(frame_waker) = frame_waker {
+            frame_waker();
         }
     }
 
@@ -158,6 +179,8 @@ impl WindowInvalidator {
             Self::record_frame_dirty(&mut inner);
             inner.dirty = true;
             cx.push_effect(Effect::Notify { emitter: entity });
+            drop(inner);
+            self.wake_frames();
             true
         } else {
             false
@@ -174,6 +197,8 @@ impl WindowInvalidator {
         if dirty {
             inner.update_count += 1;
             Self::record_frame_dirty(&mut inner);
+            drop(inner);
+            self.wake_frames();
         }
     }
 
@@ -1372,6 +1397,7 @@ impl Window {
         let appearance = platform_window.appearance();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new();
+        invalidator.set_frame_waker(platform_window.frame_waker());
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
@@ -1490,6 +1516,7 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
+            let mut idle_since: Option<Instant> = None;
             move |request_frame_options| {
                 let thermal_state = handle
                     .update(&mut cx, |_, _, cx| cx.thermal_state())
@@ -1523,16 +1550,18 @@ impl Window {
                         handle
                             .update(&mut cx, |_, window, _| window.complete_frame())
                             .log_err();
+                        idle_since = None;
                         return;
                     }
                 }
                 last_frame_time.set(Some(now));
 
-                let next_frame_callbacks = next_frame_callbacks.take();
-                if !next_frame_callbacks.is_empty() {
+                let callbacks = next_frame_callbacks.take();
+                let ran_callbacks = !callbacks.is_empty();
+                if ran_callbacks {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            for callback in next_frame_callbacks {
+                            for callback in callbacks {
                                 callback(window, cx);
                             }
                         })
@@ -1546,7 +1575,8 @@ impl Window {
                     || needs_present.get()
                     || (active.get() && input_rate_tracker.borrow_mut().is_high_rate());
 
-                if invalidator.is_dirty() || request_frame_options.force_render {
+                let draws = invalidator.is_dirty() || request_frame_options.force_render;
+                if draws {
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
@@ -1572,6 +1602,18 @@ impl Window {
                         window.complete_frame();
                     })
                     .log_err();
+
+                let pending = invalidator.is_dirty() || !next_frame_callbacks.borrow().is_empty();
+                if ran_callbacks || draws || needs_present || pending {
+                    idle_since = None;
+                } else if now.duration_since(*idle_since.get_or_insert(now)) >= FRAMES_IDLE_PAUSE {
+                    idle_since = None;
+                    handle
+                        .update(&mut cx, |_, window, _| {
+                            window.platform_window.pause_frames()
+                        })
+                        .log_err();
+                }
             }
         }));
         platform_window.on_resize(Box::new({
@@ -2233,6 +2275,7 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        self.invalidator.wake_frames();
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -2816,6 +2859,9 @@ impl Window {
             self.refresh();
         }
         self.needs_present.set(true);
+        // A frame drawn outside a frame request (a resize, a bench) is
+        // presented by the next one, which a paused platform wouldn't send.
+        self.invalidator.wake_frames();
 
         if let Some(draw_start) = draw_started_at {
             profiler::record_frame_timing(profiler::FrameTiming {
