@@ -416,6 +416,11 @@ pub(crate) struct WaylandClientState {
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
     clipboard: Clipboard,
+    /// A clipboard write that came while none of our surfaces had focus
+    /// (a terminal's OSC 52 from a background window, say). A compositor only
+    /// takes a selection from the client it focuses, so it waits for the next
+    /// keyboard enter instead of being dropped.
+    pending_clipboard: Option<gpui::ClipboardItem>,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
     cursor: Cursor,
@@ -567,6 +572,25 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    /// Own the clipboard selection with `item`, under `serial`.
+    fn set_clipboard_selection(&mut self, item: gpui::ClipboardItem, serial: u32) {
+        let (Some(data_device_manager), Some(data_device)) = (
+            self.globals.data_device_manager.clone(),
+            self.data_device.clone(),
+        ) else {
+            return;
+        };
+        let mime_types = Clipboard::mime_types(&item);
+        self.clipboard.set(item);
+        let data_source =
+            data_device_manager.create_data_source(&self.globals.qh, DataSourceKind::Clipboard);
+        for mime_type in mime_types {
+            data_source.offer(mime_type);
+        }
+        data_source.offer(self.clipboard.self_mime());
+        data_device.set_selection(Some(&data_source), serial);
+    }
+
     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
@@ -1141,6 +1165,7 @@ impl WaylandConnection {
             cursor_style: None,
             cursor_hidden_window: None,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
+            pending_clipboard: None,
             data_offers: Vec::new(),
             primary_data_offer: None,
             cursor,
@@ -1491,28 +1516,19 @@ impl WaylandConnection {
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
-        let (Some(data_device_manager), Some(data_device)) = (
-            state.globals.data_device_manager.clone(),
-            state.data_device.clone(),
-        ) else {
-            return;
-        };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            let mime_types = Clipboard::mime_types(&item);
-            state.clipboard.set(item);
+            state.pending_clipboard = None;
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
                     "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
                 );
                 return;
             };
-            let data_source = data_device_manager
-                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
-            for mime_type in mime_types {
-                data_source.offer(mime_type);
-            }
-            data_source.offer(state.clipboard.self_mime());
-            data_device.set_selection(Some(&data_source), serial.as_raw());
+            state.set_clipboard_selection(item, serial.as_raw());
+        } else {
+            // Unfocused: the compositor would refuse the selection, so it
+            // waits for focus (`wl_keyboard::Event::Enter`).
+            state.pending_clipboard = Some(item);
         }
     }
 
@@ -1531,7 +1547,13 @@ impl WaylandConnection {
         &self,
         preferences: &gpui::ClipboardImagePreferences,
     ) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read(preferences)
+        let mut state = self.0.borrow_mut();
+        // A write still waiting for focus is what we last put there; the
+        // compositor's offer is from before it.
+        if let Some(pending) = state.pending_clipboard.clone() {
+            return Some(pending);
+        }
+        state.clipboard.read(preferences)
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -2177,9 +2199,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                 this.handle_keyboard_layout_change();
             }
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.enter_token = Some(());
+                // A clipboard write made while unfocused, now that the
+                // compositor will take it.
+                if state.keyboard_focused_window.is_some()
+                    && let Some(item) = state.pending_clipboard.take()
+                {
+                    state.set_clipboard_selection(item, serial);
+                }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 let keyboard_focused_window = get_window(&mut state, &surface.id());
