@@ -5950,6 +5950,7 @@ impl Window {
             image_buffer: Some(image_buffer),
             texture: crate::ExternalTextureId(0),
             source: Size::default(),
+            corner_radii: Corners::default(),
         });
     }
 
@@ -6013,6 +6014,7 @@ impl Window {
             image_buffer: None,
             texture,
             source,
+            corner_radii: Corners::default(),
             #[cfg(target_os = "windows")]
             fence_wait: 0,
         });
@@ -6020,13 +6022,15 @@ impl Window {
 
     /// [`Window::paint_external_texture`] for a shared texture whose frame is
     /// complete once its fence reaches `fence_wait`. The wait is the GPU's:
-    /// the draw is queued behind it, and nothing here blocks.
+    /// the draw is queued behind it, and nothing here blocks. Its corners are
+    /// rounded by `corner_radii`, as an image's are.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     #[cfg(target_os = "windows")]
     pub fn paint_shared_texture(
         &mut self,
         bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
         texture: crate::ExternalTextureId,
         source: Size<DevicePixels>,
         fence_wait: u64,
@@ -6035,6 +6039,7 @@ impl Window {
 
         self.invalidator.debug_assert_paint();
 
+        let corner_radii = corner_radii.scale(self.scale_factor());
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
         self.rendered_frame.insert_primitive(PaintSurface {
@@ -6043,6 +6048,7 @@ impl Window {
             content_mask,
             texture,
             source,
+            corner_radii,
             fence_wait,
         });
     }

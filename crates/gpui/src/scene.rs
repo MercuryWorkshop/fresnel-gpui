@@ -1309,6 +1309,8 @@ pub struct PaintSurface {
     /// How much of the texture to show, from its top left (a producer may
     /// render a frame smaller than the buffer it allocated).
     pub source: crate::Size<crate::DevicePixels>,
+    /// Rounded corners, as an image's (on Windows; elsewhere unused).
+    pub corner_radii: crate::Corners<ScaledPixels>,
     /// The imported fence value to wait for (on the GPU) before sampling; 0
     /// for none.
     #[cfg(target_os = "windows")]

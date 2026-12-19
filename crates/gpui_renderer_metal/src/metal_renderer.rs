@@ -2085,6 +2085,7 @@ mod tests {
             image_buffer: Some(image_buffer.clone()),
             texture: gpui::ExternalTextureId(0),
             source: Size::default(),
+            corner_radii: Default::default(),
         });
         drop(image_buffer);
         scene.finish();

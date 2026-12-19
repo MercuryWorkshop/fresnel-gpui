@@ -11,9 +11,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, Corners, DevicePixels, ExternalTextureId,
-    GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile,
-    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, SharedTextureImage, Size,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, ExternalTextureId, GpuSpecs,
+    MonochromeSprite, PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas,
+    PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, SharedTextureImage, Size,
     SubpixelSprite, TileId, Underline, WindowBackgroundAppearance, point, quad_depth,
     quad_depth_scale,
 };
@@ -1668,7 +1668,7 @@ fn surface_sprite(surface: &PaintSurface) -> PolychromeSprite {
         opacity: 1.0,
         bounds: surface.bounds,
         content_mask: surface.content_mask,
-        corner_radii: Corners::default(),
+        corner_radii: surface.corner_radii,
         tile: AtlasTile {
             texture_id: AtlasTextureId {
                 index: 0,
