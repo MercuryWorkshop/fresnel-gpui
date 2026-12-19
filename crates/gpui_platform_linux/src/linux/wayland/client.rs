@@ -105,12 +105,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, InternalDragEvent,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -397,6 +397,9 @@ pub(crate) struct WaylandClientState {
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
+    /// A drag one of our windows started (`start_internal_drag`), while it
+    /// lasts.
+    internal_drag: Option<InternalDrag>,
     click: ClickState,
     repeat: KeyRepeat,
     pub(super) modifiers: Modifiers,
@@ -528,6 +531,21 @@ where
 pub(crate) enum DataSourceKind {
     Clipboard,
     Drag,
+    /// A drag between our own windows (`start_internal_drag`).
+    InternalDrag,
+}
+
+/// A drag between our own windows: the source we offer it with, what it
+/// carries, the window that started it, and the window of ours it is over
+/// with that window's offer.
+pub(crate) struct InternalDrag {
+    source: wl_data_source::WlDataSource,
+    mime: SharedString,
+    payload: SharedString,
+    origin: WaylandWindowStatePtr,
+    over: Option<(WaylandWindowStatePtr, wl_data_offer::WlDataOffer)>,
+    /// Where it last was over `over`'s window.
+    position: Point<Pixels>,
 }
 
 pub(crate) struct ExternalDrag {
@@ -699,6 +717,47 @@ impl WaylandClientStatePtr {
             .borrow()
             .serial_tracker
             .activation_context()
+    }
+
+    /// Start a drag of `payload` (typed `mime`) from `surface`, for the
+    /// pointer button last pressed.
+    pub(super) fn start_internal_drag(
+        &self,
+        surface: &wl_surface::WlSurface,
+        mime: &str,
+        payload: &str,
+    ) -> bool {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(origin) = get_window(&mut state, &surface.id()) else {
+            return false;
+        };
+        let (Some(data_device_manager), Some(data_device)) = (
+            state.globals.data_device_manager.clone(),
+            state.data_device.clone(),
+        ) else {
+            return false;
+        };
+        if state.button_pressed.is_none() {
+            return false;
+        }
+        let serial = state.serial_tracker.get(SerialKind::MousePress);
+        let source =
+            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::InternalDrag);
+        source.offer(mime.to_string());
+        source.set_actions(DndAction::Move);
+        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        if let Some(previous) = state.internal_drag.replace(InternalDrag {
+            source,
+            mime: mime.to_string().into(),
+            payload: payload.to_string().into(),
+            origin,
+            over: None,
+            position: Point::default(),
+        }) {
+            previous.source.destroy();
+        }
+        true
     }
 
     pub(super) fn start_external_drag(
@@ -1130,6 +1189,7 @@ impl WaylandConnection {
                 uri_read_generation: 0,
             },
             external_drag: None,
+            internal_drag: None,
             click: ClickState {
                 last_click: Instant::now(),
                 last_mouse_button: None,
@@ -3094,6 +3154,28 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
+
+                    // Our own drag: what it carries is known here, and it is
+                    // taken as soon as it is over (a move).
+                    if let Some(drag) = &mut state.internal_drag {
+                        data_offer.accept(serial, Some(drag.mime.to_string()));
+                        data_offer.set_actions(DndAction::Move, DndAction::Move);
+                        if let Some((_, previous_offer)) =
+                            drag.over.replace((drag_window.clone(), data_offer))
+                        {
+                            previous_offer.destroy();
+                        }
+                        drag.position = Point::new(x.into(), y.into());
+                        let input = PlatformInput::InternalDrag(InternalDragEvent::Motion {
+                            position: drag.position,
+                            mime: drag.mime.clone(),
+                            payload: drag.payload.clone(),
+                        });
+                        drop(state);
+                        drag_window.handle_input(input);
+                        return;
+                    }
+
                     let uri_read_generation = state.drag.begin_uri_read();
 
                     const ACTIONS: DndAction = DndAction::Copy;
@@ -3172,6 +3254,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
+                if let Some(drag) = &mut state.internal_drag
+                    && let Some((drag_window, _)) = &drag.over
+                {
+                    let drag_window = drag_window.clone();
+                    drag.position = Point::new(x.into(), y.into());
+                    let input = PlatformInput::InternalDrag(InternalDragEvent::Motion {
+                        position: drag.position,
+                        mime: drag.mime.clone(),
+                        payload: drag.payload.clone(),
+                    });
+                    drop(state);
+                    drag_window.handle_input(input);
+                    return;
+                }
                 let Some(drag_window) = state.drag.window.clone() else {
                     return;
                 };
@@ -3183,6 +3279,17 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 drag_window.handle_input(input);
             }
             wl_data_device::Event::Leave => {
+                if let Some(drag) = &mut state.internal_drag
+                    && let Some((drag_window, data_offer)) = drag.over.take()
+                {
+                    data_offer.destroy();
+                    let input = PlatformInput::InternalDrag(InternalDragEvent::Exited {
+                        payload: drag.payload.clone(),
+                    });
+                    drop(state);
+                    drag_window.handle_input(input);
+                    return;
+                }
                 let input = state.drag.handle_leave();
                 drop(state);
                 if let Some((drag_window, input)) = input {
@@ -3190,6 +3297,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Drop => {
+                if let Some(drag) = &mut state.internal_drag
+                    && let Some((drag_window, data_offer)) = drag.over.take()
+                {
+                    data_offer.finish();
+                    data_offer.destroy();
+                    let input = PlatformInput::InternalDrag(InternalDragEvent::Dropped {
+                        position: drag.position,
+                        mime: drag.mime.clone(),
+                        payload: drag.payload.clone(),
+                    });
+                    drop(state);
+                    drag_window.handle_input(input);
+                    return;
+                }
                 let input = state.drag.handle_drop();
                 drop(state);
                 if let Some((drag_window, input)) = input {
@@ -3262,6 +3383,44 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 };
                 let bytes = external_drag.bytes.clone();
                 state.clipboard.send_bytes(fd, bytes);
+            }
+            (DataSourceKind::InternalDrag, wl_data_source::Event::Send { fd, .. }) => {
+                // Asked for what it carries, by one of ours or anyone: the
+                // payload, as text.
+                let Some(drag) = state
+                    .internal_drag
+                    .as_ref()
+                    .filter(|drag| drag.source.id() == data_source.id())
+                else {
+                    return;
+                };
+                let bytes = drag.payload.as_bytes().to_vec();
+                state.clipboard.send_bytes(fd, bytes);
+            }
+            (
+                DataSourceKind::InternalDrag,
+                event @ (wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled),
+            ) => {
+                data_source.destroy();
+                let is_current = state
+                    .internal_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.source.id() == data_source.id());
+                if !is_current {
+                    return;
+                }
+                let Some(drag) = state.internal_drag.take() else {
+                    return;
+                };
+                if let Some((_, data_offer)) = drag.over {
+                    data_offer.destroy();
+                }
+                let input = PlatformInput::InternalDrag(InternalDragEvent::Ended {
+                    payload: drag.payload,
+                    dropped: matches!(event, wl_data_source::Event::DndFinished),
+                });
+                drop(state);
+                drag.origin.handle_input(input);
             }
             (
                 DataSourceKind::Drag,

@@ -2115,6 +2115,14 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn start_internal_drag(&self, mime: &str, payload: &str) -> bool {
+        let (client, surface) = {
+            let state = self.borrow();
+            (state.client.clone(), state.surface.clone())
+        };
+        client.start_internal_drag(&surface, mime, payload)
+    }
+
     fn start_window_move(&self) {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);

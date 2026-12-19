@@ -1557,6 +1557,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         WindowControls::default()
     }
     fn start_window_move(&self) {}
+    /// Carry `payload` (typed `mime`) to this app's other windows with the
+    /// platform's drag and drop; see [`crate::Window::start_internal_drag`].
+    fn start_internal_drag(&self, _mime: &str, _payload: &str) -> bool {
+        false
+    }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn can_start_external_drag(&self) -> bool {
         false

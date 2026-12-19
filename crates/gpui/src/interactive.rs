@@ -1,4 +1,7 @@
-use crate::{Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, point, seal::Sealed};
+use crate::{
+    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, SharedString, point,
+    seal::Sealed,
+};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
 
@@ -917,6 +920,52 @@ impl InputEvent for FileDropEvent {
 }
 impl MouseEvent for FileDropEvent {}
 
+/// A drag this app started itself (`Window::start_internal_drag`), carried
+/// between its own windows by the platform's drag and drop: over this
+/// window, let go on it, or (to the window that started it) over.
+#[derive(Debug, Clone)]
+pub enum InternalDragEvent {
+    /// The drag entered or moved over this window.
+    Motion {
+        /// The position of the pointer relative to the window.
+        position: Point<Pixels>,
+        /// The drag's type, as given to `start_internal_drag`.
+        mime: SharedString,
+        /// What it carries, as given to `start_internal_drag`.
+        payload: SharedString,
+    },
+    /// The drag left this window.
+    Exited {
+        /// What it carries.
+        payload: SharedString,
+    },
+    /// The drag was let go over this window.
+    Dropped {
+        /// The position of the pointer relative to the window.
+        position: Point<Pixels>,
+        /// The drag's type.
+        mime: SharedString,
+        /// What it carries.
+        payload: SharedString,
+    },
+    /// To the window that started it: the drag is over, let go on one of
+    /// our windows (`dropped`) or anywhere else / cancelled.
+    Ended {
+        /// What it carried.
+        payload: SharedString,
+        /// Whether one of our windows took it.
+        dropped: bool,
+    },
+}
+
+impl Sealed for InternalDragEvent {}
+impl InputEvent for InternalDragEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::InternalDrag(self)
+    }
+}
+impl MouseEvent for InternalDragEvent {}
+
 /// An enum corresponding to all kinds of platform input events.
 #[derive(Clone, Debug)]
 pub enum PlatformInput {
@@ -949,6 +998,8 @@ pub enum PlatformInput {
     BackGesture(BackGestureEvent),
     /// Files were dragged and dropped onto the window.
     FileDrop(FileDropEvent),
+    /// A drag started by this app, between its windows.
+    InternalDrag(InternalDragEvent),
     /// A raw touch event on a touch screen.
     Touch(TouchEvent),
 }
@@ -970,6 +1021,7 @@ impl PlatformInput {
             PlatformInput::TouchDrag(event) => Some(event),
             PlatformInput::BackGesture(event) => Some(event),
             PlatformInput::FileDrop(event) => Some(event),
+            PlatformInput::InternalDrag(event) => Some(event),
             PlatformInput::Touch(_) => None,
         }
     }
@@ -990,6 +1042,7 @@ impl PlatformInput {
             PlatformInput::TouchDrag(_) => None,
             PlatformInput::BackGesture(_) => None,
             PlatformInput::FileDrop(_) => None,
+            PlatformInput::InternalDrag(_) => None,
             PlatformInput::Touch(_) => None,
         }
     }
@@ -1012,6 +1065,7 @@ impl PlatformInput {
             PlatformInput::TouchDrag(_) => "touch_drag",
             PlatformInput::BackGesture(_) => "back_gesture",
             PlatformInput::FileDrop(_) => "file_drop",
+            PlatformInput::InternalDrag(_) => "internal_drag",
             PlatformInput::Touch(_) => "touch",
         }
     }
@@ -1033,7 +1087,8 @@ impl PlatformInput {
             | PlatformInput::LongPress(_)
             | PlatformInput::TouchDrag(_)
             | PlatformInput::BackGesture(_)
-            | PlatformInput::FileDrop(_) => None,
+            | PlatformInput::FileDrop(_)
+            | PlatformInput::InternalDrag(_) => None,
         }
     }
 }

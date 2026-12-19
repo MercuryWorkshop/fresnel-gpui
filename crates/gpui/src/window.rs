@@ -3383,6 +3383,16 @@ impl Window {
         self.platform_window.start_window_move()
     }
 
+    /// Carry `payload` (typed `mime`, private to this app) from this window
+    /// with the platform's drag and drop, for the pointer button now held.
+    /// Our windows it passes over get `InternalDragEvent`s (with their own
+    /// coordinates), and this one an `InternalDragEvent::Ended` when it is
+    /// over. While it lasts this window gets no pointer events. `false` if
+    /// the platform has no such drag (only Wayland does), and nothing starts.
+    pub fn start_internal_drag(&self, mime: &str, payload: &str) -> bool {
+        self.platform_window.start_internal_drag(mime, payload)
+    }
+
     /// Sets the width of invisible client-side decorations.
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
@@ -6638,6 +6648,10 @@ impl Window {
                 | FileDropEvent::Pending { .. }
                 | FileDropEvent::Submit { .. },
             ) => InputModality::Mouse,
+            // Likewise a drag this app started from another of its windows.
+            PlatformInput::InternalDrag(
+                crate::InternalDragEvent::Motion { .. } | crate::InternalDragEvent::Dropped { .. },
+            ) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_)
@@ -6648,9 +6662,10 @@ impl Window {
             | PlatformInput::LongPress(_)
             | PlatformInput::TouchDrag(_)
             | PlatformInput::BackGesture(_)
-            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => {
-                self.last_input_modality
-            }
+            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)
+            | PlatformInput::InternalDrag(
+                crate::InternalDragEvent::Exited { .. } | crate::InternalDragEvent::Ended { .. },
+            ) => self.last_input_modality,
         };
         if self.last_input_modality != old_modality {
             self.refresh();
@@ -6760,6 +6775,17 @@ impl Window {
                 self.mouse_position = back.start_position;
                 PlatformInput::BackGesture(back)
             }
+            PlatformInput::InternalDrag(drag) => {
+                if let crate::InternalDragEvent::Motion { position, .. }
+                | crate::InternalDragEvent::Dropped { position, .. } = &drag
+                {
+                    self.mouse_position = *position;
+                }
+                if let crate::InternalDragEvent::Dropped { .. } = &drag {
+                    cx.activate(true);
+                }
+                PlatformInput::InternalDrag(drag)
+            }
             PlatformInput::MousePressure(_)
             | PlatformInput::Touch(_)
             | PlatformInput::KeyDown(_)
@@ -6780,6 +6806,7 @@ impl Window {
             | PlatformInput::KeyDown(_) => true,
             PlatformInput::MouseExited(_)
             | PlatformInput::FileDrop(_)
+            | PlatformInput::InternalDrag(_)
             | PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_) => false,
         };
