@@ -1365,9 +1365,9 @@ thread_local! {
 }
 
 /// The platform's own code for the key whose event is being dispatched (an
-/// xkb keycode on Linux), for a handler that forwards keys to something
-/// that wants the hardware key rather than gpui's name for it. `None`
-/// outside a key event, and on platforms that don't say.
+/// xkb keycode, on Linux and on Windows), for a handler that forwards keys
+/// to something that wants the hardware key rather than gpui's name for it.
+/// `None` outside a key event, and on platforms that don't say.
 pub fn native_key_code() -> Option<u32> {
     NATIVE_KEY_CODE.with(|c| c.get())
 }

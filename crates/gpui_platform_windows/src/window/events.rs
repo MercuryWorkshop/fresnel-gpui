@@ -393,7 +393,7 @@ impl WindowsWindowInner {
             return suppress_system_menu.then_some(0);
         };
 
-        func(input);
+        with_xkb_key_code(lparam, || func(input));
         self.state.callbacks.input.set(Some(func));
 
         // Always return 0 to indicate that the message was handled, so we could properly handle `ModifiersChanged` event.
@@ -422,7 +422,7 @@ impl WindowsWindowInner {
             return Some(1);
         };
 
-        let handled = !func(input).propagate;
+        let handled = !with_xkb_key_code(lparam, || func(input)).propagate;
 
         self.state.callbacks.input.set(Some(func));
 
@@ -440,7 +440,7 @@ impl WindowsWindowInner {
             return Some(1);
         };
 
-        let handled = !func(input).propagate;
+        let handled = !with_xkb_key_code(lparam, || func(input)).propagate;
         self.state.callbacks.input.set(Some(func));
 
         if handled { Some(0) } else { Some(1) }
@@ -1798,6 +1798,50 @@ impl Drop for ImeContext {
             ImmReleaseContext(self.hwnd, self.himc).ok().log_err();
         }
     }
+}
+
+/// Run a key event's dispatch with [`gpui::native_key_code`] answering the
+/// key's xkb keycode, as on Linux: a handler forwarding hardware keys (to a
+/// Wayland compositor, say) gets the same codes on every platform.
+fn with_xkb_key_code<R>(lparam: LPARAM, f: impl FnOnce() -> R) -> R {
+    let scancode = ((lparam.0 >> 16) & 0xff) as u32;
+    let extended = (lparam.0 >> 24) & 1 == 1;
+    match evdev_key(scancode, extended) {
+        Some(code) => gpui::with_native_key_code(code + 8, f),
+        None => f(),
+    }
+}
+
+/// A set-1 scancode (with its E0 prefix as `extended`) as a Linux evdev key
+/// code. The base block is the same numbering by design; the E0 keys are not.
+fn evdev_key(scancode: u32, extended: bool) -> Option<u32> {
+    if !extended {
+        return match scancode {
+            0x01..=0x58 => Some(scancode),
+            _ => None,
+        };
+    }
+    Some(match scancode {
+        0x1c => 96,  // keypad enter
+        0x1d => 97,  // right ctrl
+        0x35 => 98,  // keypad slash
+        0x37 => 99,  // print screen
+        0x38 => 100, // right alt
+        0x47 => 102, // home
+        0x48 => 103, // up
+        0x49 => 104, // page up
+        0x4b => 105, // left
+        0x4d => 106, // right
+        0x4f => 107, // end
+        0x50 => 108, // down
+        0x51 => 109, // page down
+        0x52 => 110, // insert
+        0x53 => 111, // delete
+        0x5b => 125, // left meta
+        0x5c => 126, // right meta
+        0x5d => 127, // menu
+        _ => return None,
+    })
 }
 
 fn handle_key_event<F>(
