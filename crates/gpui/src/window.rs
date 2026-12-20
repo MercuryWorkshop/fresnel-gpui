@@ -2279,7 +2279,7 @@ impl Window {
             move |_, _| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.watched();
+                        window.keep_frame_rate();
                         window.bounds_changed(cx)
                     })
                     .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
@@ -3328,9 +3328,13 @@ impl Window {
         self.viewport_size
     }
 
-    /// Someone is working in this window whether or not it is the active one,
-    /// so its frames are not spaced apart for a while.
-    fn watched(&self) {
+    /// Draws this window's frames as they come for the next second even
+    /// while it is not the active one (see
+    /// [`App::set_inactive_window_frame_interval`]). Input and resizing do
+    /// this themselves. A view calls it when what it shows moves for someone
+    /// to watch, like video or a shared screen, which a few frames a second
+    /// would not show.
+    pub fn keep_frame_rate(&self) {
         const WATCHED_FOR: Duration = Duration::from_secs(1);
         self.unthrottled_until
             .set(Some(Instant::now() + WATCHED_FOR));
@@ -6879,7 +6883,7 @@ impl Window {
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
             self.input_rate_tracker.borrow_mut().record_input();
-            self.watched();
+            self.keep_frame_rate();
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
