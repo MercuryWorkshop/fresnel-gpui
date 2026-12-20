@@ -1031,6 +1031,7 @@ pub struct App {
     text_scale_factor_observers: SingleSubscriberSet<Handler>,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
     thermal_state_observers: SingleSubscriberSet<Handler>,
+    inactive_window_frame_interval: Option<Duration>,
     display_observers: SingleSubscriberSet<DisplayHandler>,
     /// The connected displays, as of the platform's last display change
     /// notification.
@@ -1192,6 +1193,7 @@ impl App {
                 text_scale_factor_observers: SingleSubscriberSet::new(),
                 missing_glyph_callback: Rc::default(),
                 thermal_state_observers: SingleSubscriberSet::new(),
+                inactive_window_frame_interval: None,
                 display_observers: SingleSubscriberSet::new(),
                 displays: read_displays(platform.as_ref()),
                 system_sleep_observers: SingleSubscriberSet::new(),
@@ -1946,6 +1948,22 @@ impl App {
             "windows": windows,
             "platform": self.platform.debug_state(),
         })
+    }
+
+    /// The least time between the frames of a window that is not the active
+    /// one, for every window, if the application set one.
+    pub fn inactive_window_frame_interval(&self) -> Option<Duration> {
+        self.inactive_window_frame_interval
+    }
+
+    /// Space the frames of windows that are not the active one at least
+    /// `interval` apart, in place of each window's own
+    /// [`WindowOptions::inactive_frame_interval`](crate::WindowOptions::inactive_frame_interval)
+    /// (`None`, the default, leaves those). What changes in such a window is
+    /// still drawn, later by at most the interval; a window that is being
+    /// scrolled, clicked in or resized draws every frame.
+    pub fn set_inactive_window_frame_interval(&mut self, interval: Option<Duration>) {
+        self.inactive_window_frame_interval = interval;
     }
 
     /// Returns the current thermal state of the system.

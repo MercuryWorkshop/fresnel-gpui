@@ -1352,6 +1352,9 @@ pub struct Window {
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
+    /// Until when an inactive window's frames are not spaced apart: someone
+    /// is scrolling, clicking in or resizing it.
+    unthrottled_until: Rc<Cell<Option<Instant>>>,
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
@@ -1817,6 +1820,7 @@ impl Window {
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
+        let unthrottled_until = Rc::new(Cell::new(None));
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         platform_window
@@ -1982,6 +1986,7 @@ impl Window {
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
+            let unthrottled_until = unthrottled_until.clone();
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
             #[cfg(feature = "profiler")]
@@ -2027,15 +2032,24 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
-                let power_state = handle
-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
+                let (power_state, app_inactive_frame_interval) = handle
+                    .update(&mut cx, |_, _, cx| {
+                        (
+                            (cx.thermal_state(), cx.power_mode()),
+                            cx.inactive_window_frame_interval(),
+                        )
+                    })
                     .with_context(|| {
                         format!(
                             "reading power state for frame request for window {:?}",
                             handle.window_id()
                         )
                     })
-                    .log_err();
+                    .log_err()
+                    .unzip();
+                let inactive_frame_interval = app_inactive_frame_interval
+                    .flatten()
+                    .or(inactive_frame_interval);
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
@@ -2055,8 +2069,14 @@ impl Window {
                 // it reaches the screen as soon as the platform can present it.
                 let should_throttle =
                     !request_frame_options.require_presentation && !needs_present.get();
+                // A window nobody is working in still draws what changes in
+                // it, but further apart. One being scrolled, clicked in or
+                // resized is being watched, and keeps every frame.
+                let watched = unthrottled_until
+                    .get()
+                    .is_some_and(|until| Instant::now() < until);
                 let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                    should_throttle && !active.get() && !high_rate_input && !watched;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
@@ -2258,7 +2278,10 @@ impl Window {
             let mut cx = cx.to_async();
             move |_, _| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .update(&mut cx, |_, window, cx| {
+                        window.watched();
+                        window.bounds_changed(cx)
+                    })
                     .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
                     .log_err();
             }
@@ -2519,6 +2542,7 @@ impl Window {
             needs_present,
             scene_animation_interval,
             input_rate_tracker,
+            unthrottled_until,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
@@ -3302,6 +3326,14 @@ impl Window {
     /// Returns the size of the drawable area within the window.
     pub fn viewport_size(&self) -> Size<Pixels> {
         self.viewport_size
+    }
+
+    /// Someone is working in this window whether or not it is the active one,
+    /// so its frames are not spaced apart for a while.
+    fn watched(&self) {
+        const WATCHED_FOR: Duration = Duration::from_secs(1);
+        self.unthrottled_until
+            .set(Some(Instant::now() + WATCHED_FOR));
     }
 
     /// Returns the platform's visible viewport in window-local logical pixels.
@@ -6847,6 +6879,7 @@ impl Window {
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
             self.input_rate_tracker.borrow_mut().record_input();
+            self.watched();
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
