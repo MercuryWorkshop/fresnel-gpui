@@ -122,6 +122,18 @@ impl Rems {
     }
 }
 
+static KEYBOARD_HIDES_HOVER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Let (the default) or stop keyboard input hiding hover: by default nothing
+/// is hovered from a key press until the pointer moves, so keyboard
+/// navigation shows no highlight under a still pointer. An app that keeps an
+/// element under the pointer hovered through typing, as GTK does, turns this
+/// off.
+pub fn set_keyboard_hides_hover(hides: bool) {
+    KEYBOARD_HIDES_HOVER.store(hides, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Represents the two different phases when dispatching events.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DispatchPhase {
@@ -607,7 +619,7 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if window.keyboard_hides_hover() {
             return false;
         }
         self.hit_test(window)
@@ -3944,6 +3956,13 @@ impl Window {
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
         self.last_input_modality == InputModality::Keyboard
+    }
+
+    /// Whether hover is hidden because the last input was the keyboard (see
+    /// [`set_keyboard_hides_hover`]).
+    pub(crate) fn keyboard_hides_hover(&self) -> bool {
+        KEYBOARD_HIDES_HOVER.load(std::sync::atomic::Ordering::Relaxed)
+            && self.last_input_was_keyboard()
     }
 
     /// Returns whether the last input event came from a touch screen.

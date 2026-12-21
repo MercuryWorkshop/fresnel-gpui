@@ -366,7 +366,7 @@ pub use window::{
     Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
     PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
     TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
-    outline, quad,
+    outline, quad, set_keyboard_hides_hover,
 };
 
 #[cfg(not(target_family = "wasm"))]
