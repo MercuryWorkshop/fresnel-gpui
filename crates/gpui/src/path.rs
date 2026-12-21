@@ -428,6 +428,26 @@ impl Path {
         }
     }
 
+    /// This path moved by `offset`, without building it again: a path built
+    /// once can be painted at many places.
+    pub fn translated(&self, offset: Point<Pixels>) -> Self {
+        let (dx, dy) = (offset.x.as_f32(), offset.y.as_f32());
+        let curves = self
+            .curves
+            .iter()
+            .map(|curve| PathCurve {
+                p0: point(curve.p0.x + dx, curve.p0.y + dy),
+                p1: point(curve.p1.x + dx, curve.p1.y + dy),
+                // `a` and `b` are differences of points, which a move leaves alone.
+                ..*curve
+            })
+            .collect();
+        Self {
+            curves,
+            even_odd: self.even_odd,
+        }
+    }
+
     pub(crate) fn even_odd(&self) -> bool {
         self.even_odd
     }
